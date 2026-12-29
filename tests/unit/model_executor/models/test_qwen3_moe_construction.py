@@ -18,7 +18,11 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import CompilationMode  # noqa: E402
 
-from afd_plugin.config import DEEPEP_M2N_CONNECTOR, AFDConfig  # noqa: E402
+from afd_plugin.config import (  # noqa: E402
+    DEEPEP_M2N_CONNECTOR,
+    MC2_CONNECTOR,
+    AFDConfig,
+)
 from afd_plugin.model_executor.models import qwen3_moe as adapter  # noqa: E402
 from tests.unit.fakes.model_layers import stage_type as _stage_type  # noqa: E402
 
@@ -284,7 +288,7 @@ def test_attention_causal_lm_reports_no_local_moe_modules(
 @pytest.mark.parametrize(
     ("is_cuda", "afd_config", "parallel_overrides", "message"),
     [
-        (False, AFDConfig(), {}, "CUDA only"),
+        (False, AFDConfig(), {}, "CUDA and Ascend NPU only"),
         (
             True,
             AFDConfig(compute_gate_on_attention=True),
@@ -375,8 +379,39 @@ def test_rocm_platform_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
         _platform(is_cuda=False, device_type="cuda"),
     )
 
-    with pytest.raises(RuntimeError, match="CUDA only"):
+    with pytest.raises(RuntimeError, match="CUDA and Ascend NPU only"):
         adapter._validate_supported_config(_model_config(), AFDConfig())
+
+
+def test_npu_gate_on_ffn_is_admitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ascend reaches this model through a gate-on-FFN connector."""
+    monkeypatch.setattr(
+        adapter,
+        "current_platform",
+        _platform(is_cuda=False, device_type="npu"),
+    )
+
+    adapter._validate_supported_config(
+        _model_config(),
+        AFDConfig(connector=MC2_CONNECTOR),
+    )
+
+
+def test_npu_routes_on_attention_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routing on Attention means DeepEP M2N, which is CUDA-only."""
+    monkeypatch.setattr(
+        adapter,
+        "current_platform",
+        _platform(is_cuda=False, device_type="npu"),
+    )
+
+    with pytest.raises(RuntimeError, match="gate-on-FFN connector"):
+        adapter._validate_supported_config(
+            _model_config(),
+            AFDConfig(connector=DEEPEP_M2N_CONNECTOR),
+        )
 
 
 @pytest.mark.parametrize(
