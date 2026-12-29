@@ -229,7 +229,7 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         """
         if self._initialized:
             return
-        logger.info(
+        logger.warning(
             "MC2 connector init: role=%s world_rank=%d role_rank=%d "
             "attn_size=%d ffn_size=%d -- creating AFD groups",
             self.afd_config.role,
@@ -239,7 +239,7 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             self.ffn_size,
         )
         super().init_afd_connector()
-        logger.info(
+        logger.warning(
             "MC2 connector init: AFD groups ready (%d), warming up their HCCL "
             "communicators",
             len(self.afd_pg_list),
@@ -261,7 +261,7 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         # budget is the only bound known before the first forward.
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
         self.mc2_global_bs = max(1, int(max_tokens)) * self.afd_world_size
-        logger.info(
+        logger.warning(
             "MC2 connector ready: afd_world_size=%d global_bs=%d",
             self.afd_world_size,
             self.mc2_global_bs,
