@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import logging
 import os
 import sys
 from typing import TYPE_CHECKING
@@ -70,13 +71,67 @@ class FFNActor:
         assert self.executor is not None
         return self.executor.collective_rpc(method, args=args)
 
+    def _device_free_gib(self) -> float:
+        import torch
+
+        return float(torch.npu.mem_get_info()[0]) / (1024**3)
+
+    def _abort_hccl_comms(self) -> None:
+        """Abort this process's HCCL communicators before the groups go away.
+
+        Why this exists. A grow that keeps a survivor fails at communicator
+        creation -- a parameter error when the survivor roots the rendezvous, a
+        silent stall when the newcomer does -- and three explanations are ruled
+        out: residue from an earlier resize, the survivor's history of building
+        and tearing down groups, and which end roots the meeting. What is left
+        is CANN-side state the kept process still holds, and torch_npu's HCCL
+        backend exposes two teardown calls that destroy_process_group does not
+        obviously make: abort_hccl_comm(None) and abort().
+
+        They have to run while the groups still exist, so this goes before
+        cleanup_dist_env_and_memory() rather than after. Every FFN rank
+        releases together, so aborting cannot strand a peer that is still
+        using the communicator.
+        """
+        import torch
+        from torch.distributed import distributed_c10d as c10d
+
+        logger = logging.getLogger("vllm.afd_elastic_ffn")
+        device = torch.device("npu")
+        for pg in list(c10d._world.pg_map):
+            try:
+                backend = pg._get_backend(device)
+            except Exception as exc:  # a CPU/gloo group has no NPU backend
+                logger.info("AFD release: no NPU backend for a group (%s)", exc)
+                continue
+            for name, args in (("abort_hccl_comm", (None,)), ("abort", ())):
+                call = getattr(backend, name, None)
+                if call is None:
+                    continue
+                try:
+                    call(*args)
+                    logger.info("AFD release: %s on %s", name, type(backend).__name__)
+                except Exception as exc:
+                    logger.info("AFD release: %s raised %s", name, exc)
+
     def release_role(self) -> None:
+        import torch
         from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 
+        logger = logging.getLogger("vllm.afd_elastic_ffn")
         if self.executor is not None:
+            before = self._device_free_gib()
             self.executor.shutdown()
             self.executor = None
+            if os.environ.get("VLLM_AFD_ABORT_HCCL_ON_RELEASE") == "1":
+                self._abort_hccl_comms()
             cleanup_dist_env_and_memory()
+            torch.npu.empty_cache()
+            logger.info(
+                "AFD release: device free %.2f -> %.2f GiB",
+                before,
+                self._device_free_gib(),
+            )
 
 
 class FFNActorManager:
