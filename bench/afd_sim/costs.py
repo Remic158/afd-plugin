@@ -15,6 +15,18 @@ import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+# Qwen3-30B-A3B's own config: num_experts and num_experts_per_tok.
+EXPERTS = 128
+EXPERTS_PER_ROW = 8
+
+
+def experts_touched(rows: float) -> float:
+    """Distinct experts a batch reaches, if routing were uniform.
+
+    Eight for a single row, nearly all 128 by about 60 rows.
+    """
+    return EXPERTS * (1.0 - (1.0 - EXPERTS_PER_ROW / EXPERTS) ** rows)
+
 
 class Status(StrEnum):
     UNSET = "unset"
@@ -57,6 +69,7 @@ DESCRIPTIONS = {
     "attn_row_s": "per row on the busiest Attention rank",
     "attn_context_s": "per KV token read on the busiest Attention rank",
     "ffn_row_s": "per row on one FFN rank, wire time included in serial mode",
+    "expert_touch_s": "per distinct expert one FFN card runs in a step",
     "ffn_shard_s": "expert weights touched per step, divided by the FFN size",
     "ffn_pool_s": "paid once the FFN pool has two or more cards",
     "ffn_pool_row_s": "per row the FFN cards gather from each other; same condition",
@@ -75,6 +88,7 @@ SERIAL_PARAMETERS = (
     "ffn_row_s",
     "attn_context_s",
     "attn_row_s",
+    "expert_touch_s",
     "ffn_pool_s",
     "attn_card_s",
     "ffn_pool_row_s",
@@ -106,6 +120,7 @@ def serial_features(load: StepLoad) -> dict[str, float]:
         "ffn_row_s": load.rows_per_ffn,
         "attn_context_s": load.context_max,
         "attn_row_s": load.rows_max,
+        "expert_touch_s": experts_touched(load.rows_total) / load.ffn,
         "ffn_shard_s": 1.0 / load.ffn,
         "ffn_pool_s": float(load.ffn > 1),
         "ffn_pool_row_s": load.rows_total * (load.ffn > 1),

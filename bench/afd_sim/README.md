@@ -11,6 +11,7 @@ Synchronous AFD runs every Attention rank in lockstep, so one iteration costs
 
     step = step_fixed_s
          + ffn_row_s      * rows_total / F
+         + expert_touch_s * distinct experts touched / F
          + attn_context_s * KV tokens on the busiest Attention rank
          + attn_row_s     * rows on the busiest Attention rank
          + ffn_shard_s    / F
@@ -64,4 +65,5 @@ python3 -m afd_sim.ratio --costs costs.json --topology 7:1 --topology 9:1 ...
 - The same topology has measured up to 5% apart between runs, so a card-count
   effect needs a within-run comparison, and fitted errors understate that drift.
 - `--ttft-overhead` (first-token time beyond the prefill steps) is an input.
+- The experts-touched term assumes uniform routing over Qwen3-30B-A3B's 128 experts.
 - Expert load imbalance, preemption and resizes are not modelled.

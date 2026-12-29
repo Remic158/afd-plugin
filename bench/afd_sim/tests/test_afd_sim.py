@@ -29,6 +29,7 @@ INVENTED = {
     "attn_context_s": 1e-6,
     "attn_row_s": 5e-4,
     "ffn_shard_s": 0.02,
+    "expert_touch_s": 1e-4,
     "ffn_pool_s": 0.04,
     "ffn_pool_row_s": 1e-4,
     "attn_card_s": 1e-3,
@@ -160,7 +161,7 @@ def test_probe_sweep_loads_as_points(tmp_path):
 
 
 def test_one_ffn_card_data_predicts_only_one_ffn_card(tmp_path):
-    points = burst_points(tmp_path, [(2, 1), (4, 1), (7, 1)])
+    points = burst_points(tmp_path, [(2, 1), (4, 1), (7, 1)], batches=(1, 4, 16))
     model = CostModel.from_json(fit([p for p in points if p.ratio != "7:1"]).to_json())
     held_out = compare(model, [p for p in points if p.ratio == "7:1"])
     assert all(abs(row["error"]) < 1e-3 for row in held_out)
