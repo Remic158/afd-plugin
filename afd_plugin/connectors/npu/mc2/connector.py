@@ -33,9 +33,9 @@ expert id is used as a destination-rank label:
 Both roles call each collective -- Attention through ``send_attn_output`` and
 ``recv_ffn_output``, FFN through ``recv_attn_output`` and ``send_ffn_output`` --
 and each rank passes its own dispatch results back into its own combine. A rank
-that has nothing to contribute joins with a placeholder row masked off through
-``x_active_mask``, which the operator honours: a masked rank transfers nothing
-and still completes the collective.
+that has nothing to contribute joins with a single placeholder row addressed to
+an expert on the opposite pool, which that pool discards. ``x_active_mask``
+would express this directly but cannot be used -- see ``recv_attn_output``.
 
 Scope
 -----
@@ -218,7 +218,6 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         self,
         rows_in: torch.Tensor,
         *,
-        active: bool,
         dest_expert: int,
         ubatch_idx: int,
     ) -> MC2TransferState:
@@ -239,8 +238,6 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             dtype=torch.float32,
             device=device,
         )
-        active_mask = torch.full((rows,), active, dtype=torch.bool, device=device)
-
         outputs = self._npu_ops.npu_moe_distribute_dispatch_v2(
             x=rows_in,
             expert_ids=expert_ids,
@@ -249,7 +246,6 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             ep_rank_id=self.world_rank,
             moe_expert_num=self.afd_world_size,
             expert_scales=expert_scales,
-            x_active_mask=active_mask,
             shared_expert_num=SHARED_EXPERT_NUM,
             shared_expert_rank_num=SHARED_EXPERT_RANK_NUM,
             global_bs=self.mc2_global_bs,
@@ -258,11 +254,10 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         expand_x, _dynamic_scales, assist, expert_token_nums, ep_recv = outputs[:5]
         if ubatch_idx not in self._stage_states:
             logger.info(
-                "MC2 first dispatch on stage %d: sent %d rows active=%s to "
-                "expert %d, received %d",
+                "MC2 first dispatch on stage %d: sent %d rows to expert %d, "
+                "received %d",
                 ubatch_idx,
                 rows,
-                active,
                 dest_expert,
                 int(expert_token_nums.sum().item()),
             )
@@ -337,7 +332,6 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         ubatch_idx = int(kwargs.get("ubatch_idx", context.metadata.stage_idx))
         context.states = self._dispatch(
             hidden_states,
-            active=True,
             # The destination FFN rank's world rank is its role rank, which is
             # also the id of the only expert it owns.
             dest_expert=self.role_rank % self.ffn_size,
@@ -379,15 +373,23 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         layer_idx = int(kwargs.get("layer_idx", 0))
         hidden_size = self.vllm_config.model_config.get_hidden_size()
         # An FFN rank contributes nothing of its own, so it joins the dispatch
-        # with a placeholder row that ``x_active_mask`` keeps off the wire.
+        # with one placeholder row addressed to an expert that an Attention rank
+        # owns. Attention ranks never read what dispatch delivers to them, so
+        # the row is discarded there.
+        #
+        # ``x_active_mask`` would be the natural way to keep the row off the
+        # wire, and it works for exactly one exchange: measured on 4x 910B2,
+        # every rank completes its first dispatch and combine and then hangs
+        # inside the second dispatch, with or without a stream sync. The same
+        # loop runs for as long as it is asked to once the mask is gone, so a
+        # masked rank apparently leaves the communicator unusable.
         state = self._dispatch(
             torch.zeros(
                 (IDLE_ROWS, hidden_size),
                 dtype=self.vllm_config.model_config.dtype,
                 device=torch.device(f"npu:{self.local_rank}"),
             ),
-            active=False,
-            dest_expert=0,
+            dest_expert=self.ffn_size + (self.role_rank % self.attn_size),
             ubatch_idx=ubatch_idx,
         )
         metadata = AFDTransferMetadata.create_ffn_metadata(
