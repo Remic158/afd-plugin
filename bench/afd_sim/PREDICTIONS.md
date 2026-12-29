@@ -229,3 +229,37 @@ low, which is the same fixed first-token overhead that `PREDICTIONS.md` already 
 pinned no better than ±0.15 s — a burst starting from idle plausibly pays more of it than the
 8 req/s run it was tuned on. The 256-token chunk cap dominating TTFT at long prompts is
 reproduced without anything being fitted to it.
+
+## Outcome: the 5:1 cell and the 6:1 repeat — one partial miss, one inconclusive
+
+Both registered before the runs. Scoring them against what was written, not against what
+would be convenient.
+
+**5:1: registered 220–224 ms, measured 219.5 ms — just outside the band, 0.5 ms low.** In
+per-card terms the registration said 477–483 tokens/s per card; measured 486.0, above that
+band though inside the 470–490 bounds registered as falsifying. So the step came in slightly
+better than either reading predicted. Call it a near miss on the low side rather than a hit.
+
+**The 6:1 repeat was registered as discriminating: near 0.2306 s the curvature stands, near
+0.219 s it was a boot offset, "anything between leaves it open and needs a third boot."
+Measured 0.2221 s** — 8.5 ms from the first boot and 3.1 ms from the flat value, so it lands
+in the zone I wrote down as inconclusive, leaning flat. The honest reading is that the
+curvature is **unsupported**, not retired: the loaded marginals are 2.5, 5.5 and 11.1 ms per
+card using the first boot, 2.5, 5.5 and 2.6 using the repeat, and 2.5, 5.5 and 6.8 on the
+two-boot mean. A third 6:1 boot is what my own criteria asked for.
+
+What it does settle is the conclusion the curvature threatened: **no interior maximum is
+resolvable anywhere in 4:1 to 6:1**, so the "optimum pulls in to 5:1" reading is gone and the
+plateau the hardware reaches stands — now measured across five cells rather than modelled.
+
+## Pre-registered: the 3:1 cell
+
+3:1 would place the plateau's near edge, which currently rests on a 15% gap between 2:1 and
+4:1 with nothing in between. From the measured loaded line (slope 4.20 ms per card on the
+two-boot mean, 3.35 on the repeat alone):
+
+**3:1 will come in at 209 to 212 ms, i.e. 453 to 459 tokens/s per card** — about 5% below
+4:1's 478.5 and about 11% above 2:1's 408.1. That places the near edge **between 3:1 and 4:1**,
+not at 3:1. Above 470 would mean the plateau already includes 3:1 and the climb from 2:1 is
+sharper than linear; below 445 would mean the near edge is above 3:1 and 2:1 is not as
+isolated as it looks.

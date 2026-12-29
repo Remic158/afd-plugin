@@ -74,16 +74,28 @@ Closed-loop measurement at a fixed number in flight, 128 requests per attention 
 256, all three topologies carrying the connector fix. Saturated decode throughput per card is
 just `128 x A / (step x (A + 1))` — no fit, no simulator:
 
-| A:F | step | in flight | tokens/s | tokens/s per card | vs best |
-|---|---|---|---|---|---|
-| 2:1 | 0.2091 s | 256 | 1,224 | 408.1 | −14.7% |
-| 4:1 | 0.2140 s | 512 | 2,393 | 478.5 | best |
-| 6:1 | 0.2306 s | 768 | 3,330 | 475.8 | −0.6% |
+| A:F | step | in flight | tokens/s per card | vs best |
+|---|---|---|---|---|
+| 2:1 | 0.2091 s | 256 | 408.1 | −17.4% |
+| 4:1 | 0.2140 s | 512 | 478.5 | −3.1% |
+| 5:1 | 0.2195 s | 640 | 486.0 | −1.6% |
+| 6:1, first boot | 0.2306 s | 768 | 475.8 | −3.7% |
+| 6:1, repeat | 0.2221 s | 768 | **494.0** | best |
 
-**4:1 and 6:1 are within 0.6% of each other and 2:1 is 15% below.** So the plateau's near
-edge is measured, not modelled, and it is at about 4:1; the widest ratio the hardware can form
-sits on it. The model's job is only to say what happens past 6:1, which is where no
-measurement can go.
+**4:1, 5:1 and 6:1 are flat within the boot spread — 478, 486 and 476–494 — and 2:1 is 15 to
+17% below.** The two 6:1 boots differ by 3.7%, which is the ~5% same-topology spread already
+on record, so no interior maximum is resolvable anywhere in that range. The plateau's near
+edge is measured, not modelled, and it lies between 2:1 and 4:1; the widest ratio the hardware
+can form sits on the plateau. **The model is only needed past 6:1**, which is where no
+measurement can go — and since its level comes from pre-fix runs, the measurement should be
+read as authoritative over the whole 2:1 to 6:1 range in preference to the sweep table above.
+
+The loaded per-card cost over A = 2 to 6 is **3.35 to 5.05 ms depending on which 6:1 boot is
+used** (3.35 on the repeat alone, which fits the four points with the smallest residuals at
+±1.3 ms; 5.05 on the first boot; 4.20 on their mean). The unloaded column is much cleaner:
+0.1885 / 0.1931 / 0.1961 / 0.1983 s at A = 2 / 4 / 5 / 6 is **2.48 ms per card, linear, with
+residuals under 0.3 ms** — pure exchange width, since one request in total leaves five of the
+six attention ranks idle at 6:1.
 
 These three cells carry the connector fix and the sweep above does not, a shift of about 9 ms,
 so the two tables must not be placed side by side. Each is internally consistent.
