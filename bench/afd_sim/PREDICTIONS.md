@@ -294,3 +294,40 @@ the model was pessimistic. At 3:1 it came in 10 ms **slower**. One miss each way
 outlier, is what scatter looks like; it is not a systematic optimism that would point at a
 missing term. If the 3:1 repeat lands near 212 ms, the remaining residuals are under 1.6 ms
 across five topologies and there is nothing to diagnose.
+
+## Pre-registered: the 3:1 repeat
+
+Registered before the boot, at the box thread's request, so the criterion is on the record
+rather than chosen afterwards. `b128_3a1f_rep.sh`, identical arguments to the first 3:1 cell.
+
+**Declared interest first: the slow-boot outcome is the one that vindicates my earlier 3:1
+registration**, which missed at 222.0 ms against a predicted 209–212. That is exactly why the
+criterion is written down before the number exists, and why the band below is the line's value
+rather than anything nudged toward 222.
+
+**Point prediction: 212.3 ms, the value the other four A values fit** (4.17 ms per card,
+residuals under 1.6 ms), which is 452 tokens/s per card. **Band 208 to 217 ms**, reflecting the
+boot spread actually observed — 1.9 ms between the two 4:1 boots and 8.5 ms between the two
+6:1 boots. **Prior: about 70/30 in favour of the slow boot**, because a step that falls as
+attention cards are added contradicts everything else measured, and the only structural
+candidate at A = 3 predicts the opposite sign.
+
+How to read each outcome, decided now:
+
+- **≤ 216 ms** — monotonicity is restored, the first 3:1 was a slow boot, and 3:1 stops being
+  provisional. The near edge stays between 3:1 and 4:1 but sits closer to 3:1.
+- **≥ 220 ms** — the anomaly reproduces and is real. "Linear in A" is then wrong somewhere
+  between A = 2 and A = 4, and **nothing past 6:1 should be quoted until that is understood**,
+  including the plateau's far edge. The even-division note below becomes evidence against the
+  only mechanism anyone has proposed, so the finding gets harder to write up, not easier.
+- **217 to 219 ms** — ambiguous, and declared ambiguous in advance: the two 3:1 boots would
+  then average about 220, still above 4:1, and it needs a third boot. 3:1 stays provisional and
+  the paper quotes the bracket 2:1 to 4:1 without a point inside it.
+
+### The even-division note, kept because a reviewer will reach for it
+
+A + F = 4 at 3:1 is the only topology in the sweep where 128 experts divide evenly across the
+ranks. It is the sole structural peculiarity anyone has found at A = 3, and it **predicts 3:1
+should be faster than the line, not 10 ms slower**. It is recorded here because it cuts against
+the effect being real: if the repeat lands near 212 it explains nothing and needs no explaining,
+and if the repeat lands near 222 it is evidence against the obvious mechanism.
