@@ -212,6 +212,21 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         super().__init__(rank, local_rank, vllm_config, afd_config, role_rank)
         self.afd_world_size = self.attn_size + self.ffn_size
         self.mc2_global_bs = 0
+        # Static row shapes on the FFN side, for ACL graph capture.
+        #
+        # ``recv_attn_output`` normally hands the model exactly the rows this
+        # rank was routed, which is a *data-dependent shape*: a captured graph
+        # cannot have one by construction, and resolving it calls ``.item()``
+        # on a dispatch output, which fails capture with EE1016 (synchronizing
+        # a stream during capture is not supported). With this on, the FFN
+        # receives the whole dispatch buffer every step and computes the
+        # inactive rows too, so the shape is fixed at ``mc2_global_bs``.
+        #
+        # The cost is real and is the point of measuring rather than assuming:
+        # at 4:1 with a 256-token budget the buffer is 1280 rows against ~512
+        # routed, so the FFN pays ~2.5x its expert compute to become
+        # capturable. Off by default; the eager path is unchanged.
+        self.static_rows = os.environ.get("VLLM_AFD_MC2_STATIC_ROWS") == "1"
         self._stage_states: dict[int, MC2TransferState] = {}
         self._npu_ops: ModuleType | None = None
 
@@ -507,6 +522,27 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             dest_expert=self.ffn_size + (self.role_rank % self.attn_size),
             ubatch_idx=ubatch_idx,
         )
+        received = cast(torch.Tensor, state.expand_x)
+        if self.static_rows:
+            # No ``resolve_active_rows()`` here: that call is the ``.item()``
+            # capture cannot survive, and skipping it is the whole purpose of
+            # this mode. Hand over the full buffer at its compile-time shape.
+            # ``send_ffn_output`` already writes the result back over the same
+            # buffer and ``_combine`` already reads it whole, so the inactive
+            # rows return to nobody -- the operator only sends a row back to
+            # the rank that dispatched it, and no rank dispatched these.
+            rows = int(received.shape[0])
+            return AFDA2FTransferPayload(
+                hidden_states=received,
+                context=AFDTransferContext(
+                    metadata=AFDTransferMetadata.create_ffn_metadata(
+                        layer_idx=layer_idx,
+                        stage_idx=ubatch_idx,
+                        seq_lens=[rows],
+                    ),
+                    states=state,
+                ),
+            )
         active_rows = state.resolve_active_rows()
         metadata = AFDTransferMetadata.create_ffn_metadata(
             layer_idx=layer_idx,
@@ -515,7 +551,6 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             # rank was routed nothing; the payload is sliced by active rows.
             seq_lens=[max(1, active_rows)],
         )
-        received = cast(torch.Tensor, state.expand_x)
         return AFDA2FTransferPayload(
             hidden_states=received[:active_rows],
             context=AFDTransferContext(metadata=metadata, states=state),
