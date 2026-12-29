@@ -25,6 +25,7 @@ failure recovery, because Ascend gives us no one-sided reads.
 | `expert_store_npu.py` | `NPUExpertStore`, which fixes `ExpertStore`'s CUDA-only stream sync, and `store_from_moe_layers` for binding it to a live AFD FFN worker |
 | `move_bench.py` | Moves expert weights between NPUs with ConneX's own `EPController` and reports bandwidth; also runs ConneX's placement epochs over NPU tensors |
 | `raw_d2d.py` | Raw HCCS device-to-device baseline, so the mover's framing cost can be separated from the fabric's |
+| `reshard_check.py` | CPU dry run of the shrink handover: a 64-slot source read into a 128-slot destination, layer by layer -- the asymmetric case upstream cannot express |
 | `results/` | The JSON each run writes, as measured on 910B2 cards 6 and 7 |
 
 Install on the box without disturbing the pinned torch:
@@ -154,7 +155,49 @@ checkpoint. The limitation has a mechanism behind it -- absence of remote
 memory access in the only collective library available -- rather than being
 something we merely observed.
 
-### 2. Three CUDA assumptions that fail silently rather than loudly
+### 2. The shrink handover cannot be expressed in upstream's API at all
+
+This one was found by building the call site the elastic path will use, and
+it is the sharpest "ported but not usable" result in here.
+
+`apply_moves` takes **one scalar `slots_per_rank`** and uses it for both ends
+of a move: `m.dst % slots_per_rank` for the destination and
+`m.src % slots_per_rank` for the source. That is exactly the assumption a
+resize breaks. During an FFN 2->1 shrink the survivor holds 128 slots and the
+rank it is reading from still holds 64, so no single scalar describes both
+sides, and global slot ids stop being `rank * slots_per_rank + local`.
+
+The failure mode is the worst available: handed the correct moves with the
+survivor's own count, `m.dst // slots_per_rank` names the *other* rank, this
+rank claims none of the moves, and `apply_moves` returns an **empty list** --
+no error, no outcome rows, nothing moved, destination slots left as they
+were. `reshard_check.py` asserts that no-op so it cannot come back.
+
+`SlotLayout` replaces the scalar with a count per rank, and
+`NPUExpertStore._apply_moves_layout` resolves both ends through it.
+
+A second shape assumption sits behind it: `layers`, the flat byte views and
+the transport registrations are all bound in `__init__`, and `describe()`
+publishes raw `data_ptr()` values -- but a shrink must *reallocate* each
+layer's expert tensor to the larger slot count, so the storage the store was
+built on stops existing part way through. `rebind_layer` re-registers one
+layer's new storage mid-handover, and `reshard_fetch` drives the order that
+keeps this inside a 64 GB card:
+
+> per layer: allocate the full-size tensors and copy this rank's own experts
+> in, rebind the store, run that layer's moves, return the freed blocks.
+
+Each constraint in that order was measured rather than guessed. Allocating in
+bulk cannot work at all -- 27 GiB plus 54 GiB is 81 GiB on a 64 GB card, and
+the card at one FFN rank was already 98% full. The per-layer walk only fits
+if the freed half-size blocks are **returned**: with them left in the caching
+allocator the walk peaks about 6 GiB above its final footprint, because a
+freed 64-slot block does not fit the next 128-slot request; with them
+returned it peaks 0.19 GiB above. The walk itself costs 0.26 s for 48 layers,
+of which the copy of this rank's own 27 GiB is 0.05 s -- HBM speed, as it
+should be, since that half never leaves the card.
+
+### 3. Three CUDA assumptions that fail silently rather than loudly
 
 Each of these is a CUDA call guarded by a device-type test that an NPU
 simply fails, so the code does nothing instead of raising:
@@ -179,7 +222,7 @@ port": not the transport, which is a few hundred lines, but the silent
 device-type guards scattered through code that was never meant to meet a
 third accelerator.
 
-### 3. Granularity: mobility assumes a re-pointable connection
+### 4. Granularity: mobility assumes a re-pointable connection
 
 ConneX moves an endpoint by changing where its logical id resolves to: the
 peer reconnects, in-flight steps are re-sent, nothing else in the deployment
@@ -232,6 +275,31 @@ floor is 96 collectives times a fixed per-collective cost and more bandwidth
 buys nothing there. Expert movement is a bandwidth problem; the per-token
 exchange is not.
 
+**What the shrink then projects to, as of 2026-12-29 21:47.** The arithmetic
+is now built from measured terms, with one substitution rather than a sum. A
+matched warm FFN 2->1 shrink took **66.0 s**, of which **48.15 s** was reading
+weights; everything else is 17.85 s and already includes the communicator
+rebuild. Replace the weight read with the measured movement -- 2.02 s over
+this mover plus 0.26 s of local re-shard -- and the window projects to
+**about 20 s**, against 66.0 s warm and 138.9 s cold.
+
+Call it a projection, not a result: no shrink has yet run end to end with the
+weights resident. Two things about the 17.85 s are worth knowing before
+citing it. Its sub-terms are intervals between adjacent server-log lines, so
+each absorbs anything unlogged inside it, and only the weight load prints a
+duration of its own. And the kept-rank communicator question is settled
+rather than bracketed: the process that survived that shrink created its AFD
+groups and warmed its HCCL communicators in **0.906 s**, against 0.870 s for
+the matched fresh process -- within 4%. So the 9.4 s from the bare
+three-process test was mostly a keeper waiting for joiners, which has no
+counterpart in a shrink, and it does not belong in this arithmetic.
+
+That last point also bounds what this work is worth. A kept rank rebuilding
+its own communicators in under a second means the shrink path has no fabric
+cost left to optimise: transport and re-shard together are 2.3 s of a 20 s
+projection, and the rest is pause, Ray placement, warm-up and resume. Moving
+bytes faster is finished work; the remaining window is orchestration.
+
 **Retracted from an earlier draft of this file:** that ConneX "cannot touch
 the communicator half" and that "porting it is the demonstration, not the
 fix". Both rested on the upstream comment at `afd_plugin/elastic/ffn.py:92`,
@@ -240,10 +308,10 @@ a world-size change and stalls to the 180 s timeout. That case was then
 tested directly: a process joined a group of 2, its partner left, it
 destroyed its process group and joined a **new group of 3** with two fresh
 peers over the same `file://` rendezvous -- 0.22 s to tear down, 9.4 s to a
-correct collective on all three ranks, no stall. Treat 9.4 s as a floor and
-as what HCCL *permits*: it was bare processes with one tensor and one process
-group, not a real `FFNActor` holding vLLM's DP and EP groups, our MC2 AFD
-groups and 57 GiB of weights. That experiment is separate work (branch
+correct collective on all three ranks, no stall. That 9.4 s has since been
+superseded for the shrink direction by the 0.906 s above, and most of it was
+the keeper waiting for joiners; it survives only as evidence that a
+differently-sized rejoin is permitted at all. That experiment is separate work (branch
 `a2-mc2-connector`, `VLLM_AFD_KEEP_FFN_ACTORS=1`).
 
 **And the two pieces fit together rather than competing.** Keeping weights
@@ -297,6 +365,12 @@ So the honest summary for the venue is two-sided, and both sides are results:
 Written against ConneX `d334cf7` (Dec 2026) and read against vllm-ascend's
 `RoutedExperts`. Hardware results in `results/`, measured on 910B2 cards 6
 and 7 on 2026-12-29 with the pinned torch 2.10.0 / torch_npu 2.10.0.post7 /
-CANN 9.3 stack. Not yet done: binding `store_from_moe_layers` to a live
-`AFDQwen3MoeForCausalLM` inside a running deployment, which is where the
-2.02 s meets `release_roles()`.
+CANN 9.3 stack. `reshard_check.py` is the CPU dry run of the handover and needs no NPU.
+
+Not yet done: binding `store_from_moe_layers` and `reshard_fetch` to a live
+`AFDQwen3MoeForCausalLM` inside a running deployment. `prepare_layer` is
+where that binding goes -- the real caller has to point the model's own
+expert parameters at the new storage, which nothing in here can do for it.
+The elastic resize path itself (sparing survivors `release_roles()`, and the
+`rootInfo` root for a grow) is deliberately not touched here; it is the other
+half of the same mechanism and is owned alongside this one.
