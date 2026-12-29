@@ -277,9 +277,10 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
         self.mc2_global_bs = max(1, int(max_tokens)) * self.afd_world_size
         logger.warning(
-            "MC2 connector ready: afd_world_size=%d global_bs=%d",
+            "MC2 connector ready: afd_world_size=%d global_bs=%d static_rows=%s",
             self.afd_world_size,
             self.mc2_global_bs,
+            self.static_rows,
         )
 
     def close(self) -> None:
