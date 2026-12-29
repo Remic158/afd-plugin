@@ -62,6 +62,14 @@ def main() -> int:
     parser.add_argument("--layers", type=int, default=NUM_LAYERS)
     parser.add_argument("--experts", type=int, default=NUM_EXPERTS)
     parser.add_argument(
+        "--empty-cache",
+        action="store_true",
+        help=(
+            "return each layer's freed blocks to the device after copying, "
+            "instead of leaving them in the caching allocator"
+        ),
+    )
+    parser.add_argument(
         "--ffn-ranks",
         type=int,
         default=2,
@@ -103,10 +111,16 @@ def main() -> int:
         for _ in range(args.layers)
     ]
     # Fingerprint every expert so the copy can be verified rather than assumed.
+    # bfloat16 carries 8 mantissa bits, so it represents integers exactly only
+    # to 256: a combined ``layer * 1000 + slot`` tag rounds and 106 of 256 slots
+    # compare unequal even after a correct copy. Write the two coordinates
+    # separately instead, each inside the exact range.
     for layer in range(args.layers):
         for slot in range(local):
-            gate_up[layer][slot].fill_(float(layer * 1000 + slot))
-            down[layer][slot].fill_(float(-(layer * 1000 + slot)))
+            gate_up[layer][slot].fill_(float(slot))
+            gate_up[layer][slot][0][0] = float(layer)
+            down[layer][slot].fill_(float(slot))
+            down[layer][slot][0][0] = float(layer + 100)
     torch.npu.synchronize()
     log(f"phase 1 done in {time.monotonic() - t0:.2f}s")
     free_after_own, _ = torch.npu.mem_get_info()
@@ -139,6 +153,13 @@ def main() -> int:
 
         gate_up[layer] = new_gate_up
         down[layer] = new_down
+        if args.empty_cache:
+            # Without this the walk peaks ~6 GiB above its final size: the old
+            # half-size tensors are freed but the caching allocator keeps their
+            # blocks, and they do not fit the next layer's full-size request.
+            # Returning them each layer drops the transient to 0.19 GiB and
+            # makes the next allocation cheap, because the blocks come back.
+            torch.npu.empty_cache()
         free_now, _ = torch.npu.mem_get_info()
         peak_used = max(peak_used, free_at_start - free_now)
     reshard_s = time.monotonic() - t0
@@ -153,9 +174,13 @@ def main() -> int:
     bad = 0
     for layer in range(args.layers):
         for slot in range(local):
-            if float(gate_up[layer][slot][0][0]) != float(layer * 1000 + slot):
+            if float(gate_up[layer][slot][0][0]) != float(layer):
                 bad += 1
-            if float(down[layer][slot][0][0]) != float(-(layer * 1000 + slot)):
+            if float(gate_up[layer][slot][0][1]) != float(slot):
+                bad += 1
+            if float(down[layer][slot][0][0]) != float(layer + 100):
+                bad += 1
+            if float(down[layer][slot][0][1]) != float(slot):
                 bad += 1
     log(f"phase 3: {bad} mismatched slots")
 
