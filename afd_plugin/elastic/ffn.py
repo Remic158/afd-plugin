@@ -194,6 +194,8 @@ class FFNActorManager:
             ray.kill(self.actors.pop())
             reusable.append(self.placement_groups.pop())
 
+        kept = len(self.actors)
+
         env_names = get_env_vars_to_copy(destination="AFD FFNActor")
         env = {name: os.environ[name] for name in env_names if name in os.environ}
         env["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = "0"
@@ -229,6 +231,38 @@ class FFNActorManager:
                 .remote()
             )
             self.actors.append(actor)
+
+        # A grow that keeps survivors fails at the HCCL rendezvous: rank 1, the
+        # fresh process, reports that no rank can connect to the root node
+        # (hcclCommInitRootInfoConfig, parameter error, EI0015, unconnected
+        # ranks "[1,]"). Rank order decides who the root is -- initialize_roles
+        # assigns data_parallel_rank by position in this list, and spawn()
+        # appends, so a survivor is always rank 0 and so always the root.
+        #
+        # Two experiments narrowed the cause to the kept process rather than to
+        # HCCL: a bare process rejoins a differently-sized group in 9.4 s, and
+        # it still does after creating and destroying four process groups first,
+        # so communicator history is not it. What is left is state the kept
+        # process holds on the device.
+        #
+        # VLLM_AFD_FRESH_FFN_ROOT=1 puts the fresh actors first, making one of
+        # them rank 0 and the rendezvous root, so the connecting side is the
+        # survivor rather than the newcomer. If the grow then succeeds, the
+        # blocker is a kept rank being the root and the fix is this ordering.
+        # Only meaningful together with VLLM_AFD_KEEP_FFN_ACTORS=1, since
+        # otherwise every actor here is already fresh.
+        if (
+            os.environ.get("VLLM_AFD_FRESH_FFN_ROOT") == "1"
+            and kept
+            and len(self.actors) > kept
+        ):
+            self.actors = self.actors[kept:] + self.actors[:kept]
+            # The bundles are appended in step with the actors, so they have to
+            # move with them or a rank would be configured for another's device.
+            self.placement_groups = (
+                self.placement_groups[kept:] + self.placement_groups[:kept]
+            )
+
         # Surplus bundles from a shrink, or from a replace-all that kept more
         # than the new set needs: release them so the devices return to the
         # cluster instead of leaking behind the manager.
