@@ -78,7 +78,8 @@ def main() -> int:
     for name, limit in resolvable(loads, args.noise).items():
         print(f"  {name:<15} resolves down to {limit:.2e} s per unit")
     for name, into in confounded.items():
-        print(f"  {name:<15} CANNOT be separated from {', '.join(into)}")
+        reason = f"CANNOT be separated from {', '.join(into)}" if into else "NOT SEEN"
+        print(f"  {name:<15} {reason}")
     return 0
 
 

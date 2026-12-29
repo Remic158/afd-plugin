@@ -208,7 +208,12 @@ def fit(points: list[Point]) -> CostModel:
         stderr = float(error) if math.isfinite(error) else None
         model.parameters[name] = Parameter(name, float(value), stderr, status, note)
     for name, into in confounded.items():
-        model.parameters[name].note = f"data cannot separate it from {', '.join(into)}"
+        model.parameters[name].note = (
+            f"data cannot separate it from {', '.join(into)}"
+            if into
+            else "absent from every calibrated topology"
+        )
+        model.parameters[name].mirrors = into
     quantities = [load_quantities(p.load) for p in points]
     model.calibrated_range = {
         key: (min(q[key] for q in quantities), max(q[key] for q in quantities))
@@ -219,19 +224,20 @@ def fit(points: list[Point]) -> CostModel:
 
 def separable_parameters(
     loads: list[StepLoad],
-) -> tuple[list[str], dict[str, list[str]]]:
+) -> tuple[list[str], dict[str, dict[str, float]]]:
     """Split parameters into those these loads can fit, and the confounded rest.
 
     A parameter is kept if its column adds rank to the ones already kept.
-    Each rejected one maps to the kept parameters that reproduce its column.
+    Each rejected one maps to the mix of kept parameters reproducing its column.
     """
     kept: list[str] = []
-    rejected: dict[str, list[str]] = {}
+    rejected: dict[str, dict[str, float]] = {}
     columns = {
         n: np.array([serial_features(load)[n] for load in loads])
         for n in SERIAL_PARAMETERS
     }
-    columns = {n: c / np.abs(c).max() for n, c in columns.items()}
+    scale = {n: float(np.abs(c).max()) or 1.0 for n, c in columns.items()}
+    columns = {n: c / scale[n] for n, c in columns.items()}
     for name in SERIAL_PARAMETERS:
         column = columns[name]
         if not kept:
@@ -242,9 +248,11 @@ def separable_parameters(
         if np.linalg.norm(column - basis @ mix) > RANK_TOLERANCE * len(loads):
             kept.append(name)
         else:
-            rejected[name] = [
-                k for k, m in zip(kept, mix, strict=True) if abs(m) > RANK_TOLERANCE
-            ]
+            rejected[name] = {
+                k: float(m) * scale[name] / scale[k]
+                for k, m in zip(kept, mix, strict=True)
+                if abs(m) > RANK_TOLERANCE
+            }
     return kept, rejected
 
 
@@ -316,8 +324,11 @@ def main() -> int:
     print(f"{len(seen)} points fitted, {len(held)} held out")
     print(report(model))
     for title, group in (("fitted", seen), ("held out", held)):
-        if group and not model.unset():
-            errors = [abs(float(r["error"])) for r in compare(model, group)]
+        usable = [p for p in group if not model.undetermined(p.load)]
+        if len(usable) < len(group):
+            print(f"  {title}: {len(group) - len(usable)} points undetermined")
+        if usable:
+            errors = [abs(float(r["error"])) for r in compare(model, usable)]
             print(
                 f"  {title}: median error {statistics.median(errors):.1%}, "
                 f"worst {max(errors):.1%}"

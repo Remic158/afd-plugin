@@ -29,6 +29,8 @@ INVENTED = {
     "attn_context_s": 1e-6,
     "attn_row_s": 5e-4,
     "ffn_shard_s": 0.02,
+    "ffn_pool_s": 0.04,
+    "ffn_pool_row_s": 1e-4,
     "attn_card_s": 1e-3,
     "ffn_card_s": 3e-3,
 }
@@ -69,13 +71,13 @@ def test_one_operating_point_pins_down_only_a_lump(tmp_path):
 
 def test_single_topology_cannot_separate_pool_sizes(tmp_path):
     model = fit(burst_points(tmp_path, [(2, 2)]))
-    assert {"attn_row_s", "ffn_shard_s", "ffn_card_s", "attn_card_s"} <= set(
+    assert {"ffn_pool_s", "ffn_shard_s", "ffn_card_s", "attn_card_s"} <= set(
         model.unset()
     )
 
 
 def test_calibration_recovers_costs_and_predicts_unseen_ratio(tmp_path):
-    points = burst_points(tmp_path, [(2, 2), (4, 2), (2, 1), (4, 4), (7, 1)])
+    points = burst_points(tmp_path, [(2, 2), (4, 2), (2, 1), (4, 4), (8, 8), (7, 1)])
     model = fit([p for p in points if p.ratio != "7:1"])
     for name, value in INVENTED.items():
         assert model.parameters[name].value == pytest.approx(value, rel=1e-3)
@@ -155,3 +157,12 @@ def test_probe_sweep_loads_as_points(tmp_path):
     assert point.step_s == 0.25
     assert point.load.rows_total == 8 * (97 + 31) / 32
     assert point.load.context_max == 2 * (97 + 16)
+
+
+def test_one_ffn_card_data_predicts_only_one_ffn_card(tmp_path):
+    points = burst_points(tmp_path, [(2, 1), (4, 1), (7, 1)])
+    model = CostModel.from_json(fit([p for p in points if p.ratio != "7:1"]).to_json())
+    held_out = compare(model, [p for p in points if p.ratio == "7:1"])
+    assert all(abs(row["error"]) < 1e-3 for row in held_out)
+    with pytest.raises(UnsetParameterError, match="ffn_pool_s"):
+        simulate(Deployment(9, 2, 16, 256, 4096), model, [], 0.0)

@@ -58,6 +58,8 @@ DESCRIPTIONS = {
     "attn_context_s": "per KV token read on the busiest Attention rank",
     "ffn_row_s": "per row on one FFN rank, wire time included in serial mode",
     "ffn_shard_s": "expert weights touched per step, divided by the FFN size",
+    "ffn_pool_s": "paid once the FFN pool has two or more cards",
+    "ffn_pool_row_s": "per row the FFN cards gather from each other; same condition",
     "attn_card_s": "per Attention card in the deployment",
     "ffn_card_s": "per FFN card in the deployment",
     "attn_fixed_s": "Attention share of the fixed cost; overlap mode only",
@@ -73,8 +75,10 @@ SERIAL_PARAMETERS = (
     "ffn_row_s",
     "attn_context_s",
     "attn_row_s",
-    "ffn_card_s",
+    "ffn_pool_s",
     "attn_card_s",
+    "ffn_pool_row_s",
+    "ffn_card_s",
     "ffn_shard_s",
 )
 OVERLAP_PARAMETERS = (
@@ -103,9 +107,14 @@ def serial_features(load: StepLoad) -> dict[str, float]:
         "attn_context_s": load.context_max,
         "attn_row_s": load.rows_max,
         "ffn_shard_s": 1.0 / load.ffn,
+        "ffn_pool_s": float(load.ffn > 1),
+        "ffn_pool_row_s": load.rows_total * (load.ffn > 1),
         "attn_card_s": float(load.attention),
         "ffn_card_s": float(load.ffn),
     }
+
+
+MIRROR_TOLERANCE = 1e-6
 
 
 @dataclass
@@ -115,6 +124,10 @@ class Parameter:
     stderr: float | None = None
     status: Status = Status.UNSET
     note: str = ""
+    # For an unset parameter: how the calibration data's fitted features combine
+    # into this one's. Where a load obeys the same relation, the fitted values
+    # already contain this parameter's cost and it is not missed.
+    mirrors: dict[str, float] | None = None
 
 
 class UnsetParameterError(ValueError):
@@ -160,12 +173,38 @@ class CostModel:
             if (value := self.parameters[name].value) is not None
         }
 
+    def undetermined(self, load: StepLoad) -> list[str]:
+        """Unset parameters that change the serial step time at this load."""
+        x = serial_features(load)
+        out = []
+        for name in SERIAL_PARAMETERS:
+            p = self.parameters[name]
+            if p.value is not None:
+                continue
+            if p.mirrors is None:
+                out.append(name)
+                continue
+            expected = sum(m * x[k] for k, m in p.mirrors.items())
+            if abs(expected - x[name]) > MIRROR_TOLERANCE * max(1.0, abs(x[name])):
+                out.append(name)
+        return out
+
     def step_seconds(self, load: StepLoad) -> float:
         """Time of one iteration: the token interval in serial mode, one pipeline
         cycle in overlap mode."""
-        p = self.values()
         if self.pipeline is Pipeline.SERIAL:
-            return sum(p[k] * x for k, x in serial_features(load).items())
+            missing = self.undetermined(load)
+            if missing:
+                raise UnsetParameterError(
+                    f"{load} needs parameters the data does not determine: "
+                    f"{', '.join(missing)}. Calibrate or assume() them."
+                )
+            return sum(
+                value * x
+                for k, x in serial_features(load).items()
+                if (value := self.parameters[k].value) is not None
+            )
+        p = self.values()
         attention = (
             p["attn_fixed_s"]
             + p["attn_row_s"] * load.rows_max

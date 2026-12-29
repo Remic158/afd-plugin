@@ -14,6 +14,7 @@ Synchronous AFD runs every Attention rank in lockstep, so one iteration costs
          + attn_context_s * KV tokens on the busiest Attention rank
          + attn_row_s     * rows on the busiest Attention rank
          + ffn_shard_s    / F
+         + ffn_pool_s     + ffn_pool_row_s * rows_total      (only when F > 1)
          + ffn_card_s     * F
          + attn_card_s    * A
 
@@ -25,13 +26,20 @@ Stage times add because the measured deployment does not overlap microbatches.
 `Pipeline.OVERLAP` takes the slowest stage instead, which is the model of
 arXiv 2601.21351; it covers saturated throughput only.
 
+The `ffn_pool` terms are an operator-selection rule, not a property of AFD. With
+two or more FFN cards vllm-ascend all-gathers every row and its router logits
+across the pool and reduce-scatters the result, each layer; one card skips it.
+Each card then runs only the token-expert pairs it owns, so expert compute still
+divides by F. On A2 the same code switches to MC2 at 16 or more FFN cards with at
+most 24 experts each, so nothing fitted here carries over to that size.
+
 ## Use, from `bench/`
 
 ```bash
 # 1. Would this sweep separate the parameters, and how small a slope can it see?
 python3 -m afd_sim.plan --topology 2:2 --topology 4:2 --topology 2:1 \
     --topology 4:1 --topology 4:4 --batch 1 --batch 16 --batch 128 \
-    --context 128 --context 1024 --noise 0.003
+    --context 208 --context 1024 --noise 0.003
 # 2. On the box, once per topology:
 afd_sim/sweep.sh 2 2 runs/sweep
 # 3. Fit, keeping 7:1 out so it tests the extrapolation:

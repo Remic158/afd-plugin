@@ -123,9 +123,11 @@ def simulate(
     slo: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Return run records. ``ttft_overhead_s`` is added to first tokens only."""
-    costs.values()  # fail on an unset parameter before doing any work
     if costs.pipeline is not Pipeline.SERIAL:
         raise ValueError("the serving loop models serial (non-overlapped) AFD only")
+    # Fail on an undetermined cost before doing any work.
+    size = deployment.attention
+    costs.step_seconds(StepLoad(size, deployment.ffn, 1, size, 1))
     ranks = [_Rank(deployment) for _ in range(deployment.attention)]
     requests = [_Request(i, a) for i, a in enumerate(sorted(arrivals, key=_by_time))]
     for request in requests:
