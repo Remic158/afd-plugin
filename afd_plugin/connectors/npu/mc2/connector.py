@@ -52,6 +52,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import torch
+from vllm.logger import init_logger
 
 from afd_plugin.config import AFDConfig
 from afd_plugin.connectors.metadata import (
@@ -68,6 +69,8 @@ from afd_plugin.connectors.npu.camp2p.connector import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
 
 # One placeholder row is enough for a rank that contributes nothing: the
 # operator rejects an empty leading dimension, and a masked row never leaves
@@ -156,7 +159,21 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         """
         if self._initialized:
             return
+        logger.info(
+            "MC2 connector init: role=%s world_rank=%d role_rank=%d "
+            "attn_size=%d ffn_size=%d -- creating AFD groups",
+            self.afd_config.role,
+            self.world_rank,
+            self.role_rank,
+            self.attn_size,
+            self.ffn_size,
+        )
         super().init_afd_connector()
+        logger.info(
+            "MC2 connector init: AFD groups ready (%d), warming up their HCCL "
+            "communicators",
+            len(self.afd_pg_list),
+        )
 
         import torch_npu
 
@@ -174,6 +191,11 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         # budget is the only bound known before the first forward.
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
         self.mc2_global_bs = max(1, int(max_tokens)) * self.afd_world_size
+        logger.info(
+            "MC2 connector ready: afd_world_size=%d global_bs=%d",
+            self.afd_world_size,
+            self.mc2_global_bs,
+        )
 
     def close(self) -> None:
         self._stage_states.clear()
@@ -234,6 +256,16 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             expert_token_nums_type=EXPERT_TOKEN_NUMS_TYPE,
         )
         expand_x, _dynamic_scales, assist, expert_token_nums, ep_recv = outputs[:5]
+        if ubatch_idx not in self._stage_states:
+            logger.info(
+                "MC2 first dispatch on stage %d: sent %d rows active=%s to "
+                "expert %d, received %d",
+                ubatch_idx,
+                rows,
+                active,
+                dest_expert,
+                int(expert_token_nums.sum().item()),
+            )
         state = MC2TransferState(
             batch_size=rows,
             h=int(rows_in.shape[-1]),
@@ -262,6 +294,7 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             raise RuntimeError(
                 "MC2 connector cannot combine before the matching dispatch ran",
             )
+        logger.debug("MC2 combine on stage %d: %d rows", ubatch_idx, payload.shape[0])
         result = self._npu_ops.npu_moe_distribute_combine_v2(
             expand_x=payload,
             expert_ids=state.expert_ids,
