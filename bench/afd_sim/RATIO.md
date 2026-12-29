@@ -41,6 +41,26 @@ of its measured range are shown, because the level depends on it and the shape d
 top, at both ends of the parameter range.** The deliverable this work was commissioned for
 was a prediction beyond the testbed; the prediction is that there is nothing there to find.
 
+### The same conclusion without the model
+
+Closed-loop measurement at a fixed number in flight, 128 requests per attention card, budget
+256, all three topologies carrying the connector fix. Saturated decode throughput per card is
+just `128 x A / (step x (A + 1))` — no fit, no simulator:
+
+| A:F | step | in flight | tokens/s | tokens/s per card | vs best |
+|---|---|---|---|---|---|
+| 2:1 | 0.2091 s | 256 | 1,224 | 408.1 | −14.7% |
+| 4:1 | 0.2140 s | 512 | 2,393 | 478.5 | best |
+| 6:1 | 0.2306 s | 768 | 3,330 | 475.8 | −0.6% |
+
+**4:1 and 6:1 are within 0.6% of each other and 2:1 is 15% below.** So the plateau's near
+edge is measured, not modelled, and it is at about 4:1; the widest ratio the hardware can form
+sits on it. The model's job is only to say what happens past 6:1, which is where no
+measurement can go.
+
+These three cells carry the connector fix and the sweep above does not, a shift of about 9 ms,
+so the two tables must not be placed side by side. Each is internally consistent.
+
 ### How far the plateau extends is the soft part of this answer
 
 The per-attention-card cost sets where the decline begins, and the only out-of-sample test of
@@ -51,11 +71,22 @@ measured 5.49 ms pulls the far edge in:
 |---|---|---|
 | 3.5 ms (optimistic bound) | 6:1 – 12:1 | −0.2% |
 | 5.5 ms (**primary**, measured across boots) | 6:1 – 8:1 | −2.7% |
-| 6.5 ms (beyond anything measured) | 6:1 – 7:1 | −3.9% |
+| 6.5 ms | 6:1 – 7:1 | −3.9% |
+| 8.3 ms (the marginal cost measured from A = 4 to 6) | 5:1 – 7:1 | −5.7% |
 
-**The near edge does not move and 6:1 stays on the plateau in every case; the far edge moves
-between 7:1 and 12:1.** So "the optimum is at or a little above 6:1" is the robust claim and
-"flat to 10:1" is not. Note the direction of the error: a model that under-predicts the step
+**6:1 stays on the plateau in every case; the far edge moves between 7:1 and 12:1 and the near
+edge between 5:1 and 6:1.** So the robust claim is that **the optimum lies somewhere between
+about 4:1 and 7:1 and 6:1 is on it** — and "flat to 10:1" is not.
+
+The 8.3 ms row is there because the closed-loop run also suggests the per-card cost is
+**convex rather than linear**: 2.45 ms per card from A = 2 to 4 and 8.3 ms from 4 to 6, where
+the open-loop sweep fitted a straight 5.49 ms over A = 2, 4, 5, 6 with residuals under 1.4 ms.
+One run each, the two were measured under different conditions, and the open-loop 128-per-card
+column shows no such curvature, so the curvature is not established — it is carried here as the
+pessimistic end of the range rather than as a finding. **If it is real the optimum falls to
+about 5:1, which is inside the measurable range and would make the whole question answerable on
+this box.** A repeat of 6:1 closed-loop, plus the 5:1 cell that is currently missing, would
+settle it. Note the direction of the error: a model that under-predicts the step
 at high A over-states how far the plateau runs, so the conclusion that there is nothing worth
 chasing past the testbed only gets firmer if the model is wrong this way.
 
