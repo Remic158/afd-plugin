@@ -41,6 +41,33 @@ of its measured range are shown, because the level depends on it and the shape d
 top, at both ends of the parameter range.** The deliverable this work was commissioned for
 was a prediction beyond the testbed; the prediction is that there is nothing there to find.
 
+### The answer depends on the load regime, and the fit is on pre-fix data
+
+Two corrections that arrived together and pull in opposite directions.
+
+**Half of what was fitted as AFD's per-attention-card cost was our own bug.** The connector
+carried a per-layer device synchronisation on each attention rank; since a late rank delays
+the whole collective, its cost grew with A. Re-measuring the same conditions after the fix:
+the step falls 11–17 ms at 2:1 and **26–27 ms at 6:1**, and the open-loop per-card slope falls
+from 6.25 and 4.75 ms (at 1 and 16 requests per card) to **2.25 and 2.5 ms**. Every fitted
+number in the sweep table above comes from pre-fix runs, so its absolute level is high and part
+of its A-slope is the bug, not the hardware. Those rows want recalibrating on post-fix sweep
+files, which do not exist yet.
+
+**But the per-card cost also depends on how the load is offered**, and that decides which
+figure belongs here. After the fix the *closed-loop* slope is 5.4 ms per card against the
+open-loop 2.25–2.5, because an open-loop burst drains while it decodes and so runs at a lower
+average batch than a held concurrency. A deployment sized to a target attainment runs near its
+capacity with a standing queue, which is the closed-loop case, so **5.4 ms is the right value
+for the sweep above and the 5.5 ms column is about right — but for a new reason.** It is not
+confirmation: the old pre-fix open-loop 5.25–5.5 agreeing with the new post-fix closed-loop
+5.4 is two offsetting errors.
+
+So the honest statement has a regime in it. **For a saturated deployment the per-card cost is
+about 5.4 ms and the optimum is 4:1 to 7:1. For bursty load it is about 2.5 ms, which on the
+sensitivity table puts the plateau at 6:1 to 12:1 and the optimum at or beyond the hardware's
+edge.** That is the opposite direction from the curvature below, and both are live.
+
 ### The same conclusion without the model
 
 Closed-loop measurement at a fixed number in flight, 128 requests per attention card, budget
@@ -196,6 +223,10 @@ range. Beyond 4:1 that is `attention`, `ratio` and `rows_per_attention`.
   sign of turnover, which is consistent with a plateau beginning there and nothing else.
 - `ffn_row_s` was the stated weak point in the earlier version and is now bounded small, so
   the 1,024-row extrapolation it worried about no longer carries the result.
+- **The KV term is measured to be zero over the range that matters and has been dropped.** At
+  2:2 with 16 requests per card, TPOT is 0.262 s at prompts of 128, 512, 1024 and 1792 tokens,
+  flat to the millisecond; only TTFT moves, which is the 256-token chunk cap showing up as a
+  queue. The fit had already put it at 2.4e-9 ± 4.3e-9 s per token.
 - Nothing here covers F > 2, graph mode, overlap, or a model whose expert count lets the
   hardware pick MC2. Each of those changes the fixed term, and the fixed term is 83% of the
   step.

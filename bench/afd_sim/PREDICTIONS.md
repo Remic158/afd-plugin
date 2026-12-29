@@ -210,3 +210,22 @@ between leaves it open and needs a third boot.
 
 Note which way each outcome cuts: the flat result is the one that would *weaken* the claim
 that the optimum is reachable here, so this is not a test the stated conclusion can only win.
+
+## Against the context sweep: chunked prefill, out of sample
+
+The fit uses decode steps only and no TTFT, so the measured TTFT-versus-prompt-length curve is
+an independent check of the prefill and admission side. Burst of 16 requests per attention card
+at 2:2, budget 256, median TTFT:
+
+| prompt | chunks | measured | simulated | error |
+|---|---|---|---|---|
+| 128 | 1 | 2.167 s | 1.655 s | −24% |
+| 512 | 2 | 5.301 s | 5.257 s | −1% |
+| 1,024 | 4 | 9.726 s | 9.967 s | +2% |
+| 1,792 | 7 | 16.448 s | 17.032 s | +4% |
+
+**Within 4% wherever the prompt needs more than one chunk.** The single-chunk case is 0.5 s
+low, which is the same fixed first-token overhead that `PREDICTIONS.md` already records as
+pinned no better than ±0.15 s — a burst starting from idle plausibly pays more of it than the
+8 req/s run it was tuned on. The 256-token chunk cap dominating TTFT at long prompts is
+reproduced without anything being fitted to it.
