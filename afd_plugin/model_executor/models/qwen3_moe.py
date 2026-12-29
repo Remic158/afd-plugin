@@ -108,10 +108,22 @@ def _validate_supported_config(
     vllm_config: VllmConfig,
     afd_config: AFDConfig,
 ) -> None:
-    """Reject Qwen3 MoE modes not covered by the initial CUDA contract."""
+    """Reject Qwen3 MoE modes this model does not cover."""
     parallel_config = vllm_config.parallel_config
     if not current_platform.is_cuda():
-        raise RuntimeError("AFD Qwen3 MoE currently supports CUDA only")
+        # Ascend reaches this model through a gate-on-FFN connector, where the
+        # FFN side runs the native gate and the whole MoE block, so nothing
+        # platform-specific is needed of the model itself. The guard used to
+        # name CUDA alone because nothing else had been tried.
+        if current_platform.device_type != "npu":
+            raise RuntimeError("AFD Qwen3 MoE supports CUDA and Ascend NPU only")
+        if _routes_on_attention(afd_config):
+            # Routing on Attention means a routed-experts connector, and both
+            # of those are DeepEP M2N, which is CUDA-only.
+            raise RuntimeError(
+                "AFD Qwen3 MoE on Ascend NPU requires a gate-on-FFN connector; "
+                f"{afd_config.connector} routes on Attention",
+            )
     # DeepEP M2N routes on Attention. Its FFN runs only routed experts and
     # keeps the native gate built but unused.
     # validate_gpu_model_runner_v2_config requires the Attention-side gate.
