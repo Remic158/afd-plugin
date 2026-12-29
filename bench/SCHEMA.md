@@ -53,6 +53,11 @@ dies half way still leaves a valid, readable file.
   topology **at t0**; later changes are `event` records, not edits to this line.
 - `trace.prompt_tokens` / `output_tokens` may be a number for a fixed shape or
   the name of a distribution; per-request truth is on each `request` record.
+- `drain_before_run` records whether the engine was empty when the run started:
+  `{"waited_s": 12.0, "drained": true}`. Killing a client does not abort what
+  the engine already admitted, so a run that starts behind a backlog measures
+  the previous run. `drained: false` means the wait timed out and the run is
+  suspect; the analysis should say so rather than average it in.
 
 ## 2. `request` — one per request, written when it finishes
 

@@ -244,6 +244,59 @@ async def fire_scale(
     print(f"[scale] {role} -> {size}: http={status} {message}", file=sys.stderr)
 
 
+async def engine_queue_depth(
+    session: aiohttp.ClientSession, endpoint: str
+) -> int | None:
+    """Running + waiting across every engine, or None if /metrics is unreadable."""
+    try:
+        async with session.get(
+            f"{endpoint}/metrics", timeout=aiohttp.ClientTimeout(total=10)
+        ) as resp:
+            text = await resp.text()
+    except Exception:  # noqa: BLE001
+        return None
+    total = 0.0
+    seen = False
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        name = line.split("{", 1)[0].split(" ", 1)[0]
+        if name in ("vllm:num_requests_running", "vllm:num_requests_waiting"):
+            try:
+                total += float(line.rsplit(" ", 1)[1])
+                seen = True
+            except (IndexError, ValueError):
+                pass
+    return int(total) if seen else None
+
+
+async def wait_for_drain(
+    session: aiohttp.ClientSession, endpoint: str, timeout: float
+) -> dict[str, Any]:
+    """Block until the engine holds nothing.
+
+    Killing a client does not abort what the engine already admitted, so
+    without this a run inherits the previous run's backlog and measures it.
+    Learned the hard way: a probe at 0.3 rps completed nothing in 76 s because
+    26 requests from the run before were still decoding.
+    """
+    started = time.monotonic()
+    last: int | None = None
+    while time.monotonic() - started < timeout:
+        last = await engine_queue_depth(session, endpoint)
+        if last is None:
+            return {"waited_s": round(time.monotonic() - started, 1),
+                    "drained": None, "note": "/metrics unreadable"}
+        if last == 0:
+            return {"waited_s": round(time.monotonic() - started, 1), "drained": True}
+        await asyncio.sleep(2.0)
+    return {
+        "waited_s": round(time.monotonic() - started, 1),
+        "drained": False,
+        "queue_depth": last,
+    }
+
+
 async def sample_metrics(
     session: aiohttp.ClientSession,
     writer: Writer,
@@ -299,6 +352,17 @@ async def main_async(args: argparse.Namespace) -> int:
     if not arrivals:
         sys.exit("trace produced no arrivals")
 
+    drain: dict[str, Any] = {"skipped": True}
+    if args.wait_drain > 0:
+        async with aiohttp.ClientSession() as probe:
+            drain = await wait_for_drain(probe, args.endpoint, args.wait_drain)
+        if drain.get("drained") is False:
+            print(
+                f"[warn] engine still holds {drain.get('queue_depth')} requests after "
+                f"{drain['waited_s']}s; this run starts behind a backlog",
+                file=sys.stderr,
+            )
+
     writer = Writer(args.out)
     t0 = time.monotonic()
     run_id = args.run_id or os.path.splitext(os.path.basename(args.out))[0]
@@ -325,6 +389,7 @@ async def main_async(args: argparse.Namespace) -> int:
             },
             "slo": {"ttft_s": args.slo_ttft, "tpot_s": args.slo_tpot},
             "notes": args.notes,
+            "drain_before_run": drain,
         }
     )
 
@@ -400,6 +465,8 @@ def main() -> int:
     p.add_argument("--drain-timeout", type=int, default=600)
     p.add_argument("--request-timeout", type=float, default=900.0)
     p.add_argument("--metrics-interval", type=float, default=1.0)
+    p.add_argument("--wait-drain", type=float, default=300.0,
+                   help="seconds to wait for the engine to empty before starting; 0 skips")
     p.add_argument("--run-id", default=None)
     p.add_argument("--notes", default="")
     p.add_argument("--out", required=True)
