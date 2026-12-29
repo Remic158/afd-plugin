@@ -67,3 +67,29 @@ prediction by 1 ms, so the two card counts are not fighting each other.
 The saturating F = 1 term is an empirical shape with no mechanism behind it. The
 box thread has since shown the effect is absent at both 2:2 and 4:2, so it needs
 a single FFN card and does not depend on the Attention count.
+
+## The confound that limits the 7:1 absolute prediction
+
+Each topology was measured in exactly one boot, so a constant offset belonging to
+that boot cannot be told from a cost belonging to that card count. The
+condition-1/condition-6 repeats bound drift *within* a boot at 4 ms, which is not
+the same thing: they say nothing about the offset *between* boots, measured
+earlier at 10-13 ms.
+
+Two of the fitted terms sit either side of that line.
+
+- The fixed cost of a second FFN card, about 72 ms, is safe. It is far larger
+  than any plausible boot offset, and `c1-ffn` measured it inside a single boot
+  by resizing 2:2 to 2:1 and back: 0.278, 0.208, 0.277 s.
+- The cost per Attention card, about 2-3 ms, is not. It rests on 4:1 against 2:1
+  across two boots, an 11 ms difference at one request per card. The `c1-attention`
+  run resized 2 to 4 and back within one boot but at light load, and drifted 14 ms
+  across the run, so it cannot settle it either.
+
+At 7:1 that term is multiplied by seven, so it contributes about 20 ms. If it is
+really zero, every 7:1 figure above falls by roughly 15 ms. **The rise from 16 to
+128 requests per card is unaffected**, because the Attention count does not change
+with N, which is why the rise and not the absolute is the stated test.
+
+The clean experiment is a single boot that resizes Attention 2 to 4 and back while
+holding 16 requests per card, reading the step time in each phase.
