@@ -19,7 +19,6 @@ import json
 import math
 import statistics
 import sys
-from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from itertools import combinations
@@ -37,7 +36,7 @@ from afd_sim.costs import (
     serial_features,
 )
 
-CONTEXT_BIN_TOKENS = 256
+CONTEXT_BIN_TOKENS = 2048
 RANK_TOLERANCE = 1e-9
 # Below this many standard errors a fitted slope is indistinguishable from zero.
 SIGNIFICANT_STDERRS = 2.0
@@ -67,32 +66,42 @@ def points_from_run(run: analyze.Run) -> list[Point]:
     request counts that divide by the Attention size.
     """
     served = [r for r in run.requests if r.get("token_times") and r["prompt_tokens"]]
-    prefills = sorted((r["t_sent"], r["t_first_token"]) for r in served)
+    if not served:
+        return []
+    first = np.array([r["t_first_token"] for r in served])
+    last = np.array([r["t_last_token"] for r in served])
+    prompts = np.array([r["prompt_tokens"] for r in served])
+    lengths = np.array([len(r["token_times"]) for r in served])
+    start = np.concatenate([r["token_times"][:-1] for r in served])
+    end = np.concatenate([r["token_times"][1:] for r in served])
+    middle = (start + end) / 2
     windows = [(w["t_begin"], w["t_end"]) for w in run.windows()]
-    blocked = prefills + windows
+    blocked_from = np.sort([r["t_sent"] for r in served] + [b for b, _ in windows])
+    blocked_to = np.sort(np.concatenate([first, [e for _, e in windows]]))
+    clean = np.searchsorted(blocked_from, end) == np.searchsorted(
+        blocked_to, start, side="right"
+    )
+    started, finished = np.argsort(first), np.argsort(last)
+    n_started = np.searchsorted(first[started], middle, side="right")
+    n_finished = np.searchsorted(last[finished], middle)
+    emitted = np.searchsorted(
+        np.sort(np.concatenate([r["token_times"] for r in served])),
+        middle,
+        side="right",
+    )
+    active = n_started - n_finished
+    context = (
+        _prefix_sums(prompts[started])[n_started]
+        - _prefix_sums((prompts + lengths)[finished])[n_finished]
+        + emitted
+    )
     buckets: dict[tuple[int, int, int, int], list[tuple[float, float]]]
     buckets = defaultdict(list)
-    for record in served:
-        times = record["token_times"]
-        for start, end in zip(times, times[1:], strict=False):
-            if any(b < end and e > start for b, e in blocked):
-                continue
-            middle = (start + end) / 2
-            active = [
-                r for r in served if r["t_first_token"] <= middle <= r["t_last_token"]
-            ]
-            context = sum(
-                r["prompt_tokens"] + bisect_right(r["token_times"], middle)
-                for r in active
-            )
-            attention, ffn = _topology_at(run, middle)
-            key = (
-                attention,
-                ffn,
-                len(active),
-                int(context / attention // CONTEXT_BIN_TOKENS),
-            )
-            buckets[key].append((end - start, context / attention))
+    for i in np.flatnonzero(clean):
+        attention, ffn = _topology_at(run, middle[i])
+        per_rank = float(context[i]) / attention
+        key = (attention, ffn, int(active[i]), int(per_rank // CONTEXT_BIN_TOKENS))
+        buckets[key].append((float(end[i] - start[i]), per_rank))
     points = []
     for (attention, ffn, active_count, _), samples in sorted(buckets.items()):
         gaps = [gap for gap, _ in samples]
@@ -113,6 +122,10 @@ def points_from_run(run: analyze.Run) -> list[Point]:
             )
         )
     return points
+
+
+def _prefix_sums(values: np.ndarray) -> np.ndarray:
+    return np.concatenate([[0], np.cumsum(values)])
 
 
 def points_from_probe(path: str) -> list[Point]:
