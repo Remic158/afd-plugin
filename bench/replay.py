@@ -154,7 +154,12 @@ async def one_request(
             record["http_status"] = resp.status
             if resp.status != 200:
                 record["error"] = (await resp.text())[:500]
-                record["status"] = "refused" if resp.status < 500 else "error"
+                # 503 is how the elastic branch says "currently scaling":
+                # a deliberate refusal, not a fault, and the distinction is
+                # the whole point of the measurement.
+                record["status"] = (
+                    "refused" if resp.status < 500 or resp.status == 503 else "error"
+                )
             else:
                 async for raw in resp.content:
                     line = raw.decode("utf-8", "replace").strip()
