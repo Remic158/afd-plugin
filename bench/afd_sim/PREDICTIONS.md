@@ -93,3 +93,36 @@ with N, which is why the rise and not the absolute is the stated test.
 
 The clean experiment is a single boot that resizes Attention 2 to 4 and back while
 holding 16 requests per card, reading the step time in each phase.
+
+## The second FFN card's cost against batch size, and what it bounds
+
+Gap between the 2:2 and 2:1 boots, per condition, from the sweep files:
+
+| requests per Attention card | rows per FFN card at 2:1 | gap |
+|---|---|---|
+| 1 | 2 | 66 ms |
+| 16 | 32 | 53 ms |
+| 128 | 256 | 52 ms |
+
+Almost all the narrowing happens by 16 per card and then stops. That matches the
+saturating term the model already applies at F = 1 within the first few rows, not
+a per-row benefit from spreading experts over two cards.
+
+So over 32 to 256 rows the gap moves at most 1 ms, bounding any per-row saving
+from F = 2 at under 4.5 microseconds a row. For that saving to repay a 52 ms
+penalty would take more than 11,000 rows on one FFN card, against the 256 the
+operator accepts per call. **One FFN card wins over everything this hardware can
+form, and the margin is not closing.** Stated as a bound, not an estimate: the
+expert compute does divide by F in the code, it is simply too small to see here.
+
+## Pre-registered: what the one-row-per-card timing should show
+
+Written 2026-12-29 18:45 UTC, before `latency_floor.sh` runs. At 16 per card the
+whole 2:2-against-2:1 difference sat in the Attention rank's combine window,
+1.53 ms a layer. At one row per card the step gap is 66 ms, so:
+
+- Attention combine gap should be about 1.4 ms a layer, close to the 1.53 above.
+- Dispatch on both roles and combine on the FFN rank should move by under 0.5 ms.
+
+If instead the combine gap mostly vanishes at one row, the F > 1 cost is per-row
+after all and the model's fixed term is wrong.
