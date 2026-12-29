@@ -59,9 +59,11 @@ twice the measured range.**
 
 - The per-attention-card term is still confounded with the between-boot offset (one boot per
   topology; within-boot drift <= 4 ms, between-boot 10–13 ms). Forcing it to zero raises
-  per-card goodput by 4–5% at every ratio and moves the peak from 8:1 to 8:1 — unchanged —
-  with the flat region widening. **So the headline survives the worst case of that confound**,
-  which is why it is stated before the within-boot resize run settles it.
+  per-card goodput by 4–5% at every ratio and leaves the peak at 8:1, with the flat region
+  widening (16:1 then loses 5% rather than 8%). In the simpler saturated-throughput measure,
+  which ignores queueing, the peak moves from 8 to 10. **So the headline survives the worst
+  case of that confound**, which is why it is stated before the within-boot resize run
+  settles it.
 - `ffn_row_s` carries a 14% standard error and is what creates the peak, so it is the
   parameter worth measuring further. A 7:1 or 6:1 boot at `max-num-batched-tokens` 160 would
   double the measured FFN-row range and is the single most valuable remaining run.
