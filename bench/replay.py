@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Open-loop trace replay against an OpenAI-compatible endpoint.
+
+Writes one JSONL run file in the schema described in SCHEMA.md beside this
+file. It measures and records; it computes nothing. Use analyze.py for that.
+
+    python3 replay.py --system afd_elastic --topology attention=2,ffn=2 \
+        --model qwen3-moe --rate 8 --duration 600 \
+        --scale ffn:1@120 --scale ffn:2@300 \
+        --out runs/afd-elastic-qwen3-poisson8.jsonl
+
+The generator is deliberately open loop: arrivals come from the trace, never
+from the previous response, because a closed loop cannot show a queue building
+during a resize. If it cannot keep up it says so on stderr and the lag is on
+every record, so the analysis can throw the run out.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import random
+import sys
+import time
+from typing import Any
+
+try:
+    import aiohttp
+except ImportError:  # pragma: no cover - environment problem, not a bug
+    sys.exit("aiohttp is required: pip install aiohttp")
+
+SCHEMA = 1
+
+
+class Writer:
+    """Append-only JSONL writer, flushed per line so a killed run is readable."""
+
+    def __init__(self, path: str) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        self._fh = open(path, "w", encoding="utf-8")
+        self._lock = asyncio.Lock()
+
+    async def write(self, record: dict[str, Any]) -> None:
+        line = json.dumps(record, separators=(",", ":"))
+        async with self._lock:
+            self._fh.write(line + "\n")
+            self._fh.flush()
+
+    def close(self) -> None:
+        self._fh.close()
+
+
+def parse_topology(text: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for part in filter(None, text.split(",")):
+        key, _, value = part.partition("=")
+        out[key.strip()] = int(value)
+    return out
+
+
+def parse_scale(text: str) -> tuple[str, int, float]:
+    """``ffn:1@120`` -> ("ffn", 1, 120.0)."""
+    target, _, at = text.partition("@")
+    role, _, size = target.partition(":")
+    return role.strip(), int(size), float(at)
+
+
+def poisson_arrivals(rate: float, duration: float, seed: int) -> list[float]:
+    rng = random.Random(seed)
+    times: list[float] = []
+    t = 0.0
+    while True:
+        t += rng.expovariate(rate)
+        if t >= duration:
+            return times
+        times.append(t)
+
+
+def load_arrivals(path: str, duration: float) -> list[float]:
+    """One arrival time in seconds per line, or a JSONL with an ``arrival`` key."""
+    times: list[float] = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                times.append(float(json.loads(line)["arrival"]))
+            else:
+                times.append(float(line))
+    times.sort()
+    return [t for t in times if t < duration]
+
+
+def build_prompt(approx_tokens: int, rng: random.Random) -> str:
+    """A prompt of roughly the requested length.
+
+    Deliberately not tokenizer-exact: the server reports the true count in
+    usage, and that is what lands on the record. Words are drawn so prefix
+    caching cannot collapse different requests into one.
+    """
+    head = f"Request {rng.randrange(1 << 30)}. Summarize the following notes.\n"
+    filler = " ".join(rng.choice(WORDS) for _ in range(max(0, approx_tokens - 16)))
+    return head + filler
+
+
+WORDS = (
+    "network latency scheduling throughput cluster tensor expert routing cache "
+    "replica kernel pipeline batch token decode prefill attention gateway queue "
+    "bandwidth topology placement migration window drain resume capacity"
+).split()
+
+
+async def one_request(
+    session: aiohttp.ClientSession,
+    writer: Writer,
+    t0: float,
+    req_id: str,
+    t_arrival: float,
+    prompt: str,
+    args: argparse.Namespace,
+) -> None:
+    record: dict[str, Any] = {
+        "type": "request",
+        "id": req_id,
+        "t_arrival": round(t_arrival, 6),
+        "t_sent": None,
+        "t_first_token": None,
+        "t_last_token": None,
+        "token_times": [],
+        "prompt_tokens": None,
+        "output_tokens": 0,
+        "status": "error",
+        "http_status": None,
+        "error": None,
+    }
+    body = {
+        "model": args.model,
+        "prompt": prompt,
+        "max_tokens": args.output_tokens,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    record["t_sent"] = round(time.monotonic() - t0, 6)
+    try:
+        async with session.post(
+            f"{args.endpoint}/v1/completions",
+            json=body,
+            timeout=aiohttp.ClientTimeout(total=args.request_timeout),
+        ) as resp:
+            record["http_status"] = resp.status
+            if resp.status != 200:
+                record["error"] = (await resp.text())[:500]
+                record["status"] = "refused" if resp.status < 500 else "error"
+            else:
+                async for raw in resp.content:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    chunk = json.loads(payload)
+                    now = round(time.monotonic() - t0, 6)
+                    for choice in chunk.get("choices") or ():
+                        if choice.get("text"):
+                            record["token_times"].append(now)
+                    usage = chunk.get("usage")
+                    if usage:
+                        record["prompt_tokens"] = usage.get("prompt_tokens")
+                        record["output_tokens"] = usage.get("completion_tokens")
+                if record["token_times"]:
+                    record["t_first_token"] = record["token_times"][0]
+                    record["t_last_token"] = record["token_times"][-1]
+                    record["status"] = "ok"
+                    if not record["output_tokens"]:
+                        record["output_tokens"] = len(record["token_times"])
+                else:
+                    record["error"] = "no tokens received"
+    except asyncio.TimeoutError:
+        record["status"] = "timeout"
+        record["error"] = f"no completion within {args.request_timeout}s"
+    except Exception as exc:  # noqa: BLE001 - a dead endpoint is data, not a crash
+        record["error"] = f"{type(exc).__name__}: {exc}"
+    await writer.write(record)
+
+
+async def fire_scale(
+    session: aiohttp.ClientSession,
+    writer: Writer,
+    t0: float,
+    role: str,
+    size: int,
+    at: float,
+    args: argparse.Namespace,
+) -> None:
+    await asyncio.sleep(max(0.0, at - (time.monotonic() - t0)))
+    await writer.write(
+        {
+            "type": "event",
+            "name": "scale_begin",
+            "t": round(time.monotonic() - t0, 6),
+            "role": role,
+            "from_size": None,
+            "to_size": size,
+        }
+    )
+    status: int | None = None
+    message = ""
+    try:
+        async with session.post(
+            f"{args.endpoint}/scale_elastic_ep",
+            json={
+                "new_data_parallel_size": size,
+                "role": role,
+                "drain_timeout": args.drain_timeout,
+            },
+            timeout=aiohttp.ClientTimeout(total=args.drain_timeout + 300),
+        ) as resp:
+            status = resp.status
+            message = (await resp.text())[:300]
+    except Exception as exc:  # noqa: BLE001
+        message = f"{type(exc).__name__}: {exc}"
+    await writer.write(
+        {
+            "type": "event",
+            "name": "scale_end",
+            "t": round(time.monotonic() - t0, 6),
+            "role": role,
+            "from_size": None,
+            "to_size": size,
+            "http_status": status,
+            "message": message,
+        }
+    )
+    print(f"[scale] {role} -> {size}: http={status} {message}", file=sys.stderr)
+
+
+async def sample_metrics(
+    session: aiohttp.ClientSession,
+    writer: Writer,
+    t0: float,
+    interval: float,
+    endpoint: str,
+    stop: asyncio.Event,
+) -> None:
+    wanted = (
+        "vllm:num_requests_running",
+        "vllm:num_requests_waiting",
+        "vllm:gpu_cache_usage_perc",
+    )
+    while not stop.is_set():
+        try:
+            async with session.get(
+                f"{endpoint}/metrics", timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
+                text = await resp.text()
+            metrics: dict[str, float] = {}
+            for line in text.splitlines():
+                if line.startswith("#"):
+                    continue
+                name = line.split("{", 1)[0].split(" ", 1)[0]
+                if name in wanted:
+                    try:
+                        metrics[name] = float(line.rsplit(" ", 1)[1])
+                    except (IndexError, ValueError):
+                        pass
+            if metrics:
+                await writer.write(
+                    {
+                        "type": "sample",
+                        "t": round(time.monotonic() - t0, 6),
+                        "metrics": metrics,
+                    }
+                )
+        except Exception:  # noqa: BLE001 - sampling must never kill a run
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def main_async(args: argparse.Namespace) -> int:
+    rng = random.Random(args.seed)
+    arrivals = (
+        load_arrivals(args.trace, args.duration)
+        if args.trace
+        else poisson_arrivals(args.rate, args.duration, args.seed)
+    )
+    if not arrivals:
+        sys.exit("trace produced no arrivals")
+
+    writer = Writer(args.out)
+    t0 = time.monotonic()
+    run_id = args.run_id or os.path.splitext(os.path.basename(args.out))[0]
+    await writer.write(
+        {
+            "type": "run",
+            "schema": SCHEMA,
+            "run_id": run_id,
+            "t0_unix": time.time(),
+            "system": args.system,
+            "topology": parse_topology(args.topology),
+            "model": args.model_path or args.model,
+            "served_model_name": args.model,
+            "endpoint": args.endpoint,
+            "trace": {
+                "name": "file" if args.trace else "poisson",
+                "path": args.trace,
+                "rate_rps": None if args.trace else args.rate,
+                "duration_s": args.duration,
+                "seed": args.seed,
+                "requests": len(arrivals),
+                "prompt_tokens": args.prompt_tokens,
+                "output_tokens": args.output_tokens,
+            },
+            "slo": {"ttft_s": args.slo_ttft, "tpot_s": args.slo_tpot},
+            "notes": args.notes,
+        }
+    )
+
+    connector = aiohttp.TCPConnector(limit=0)
+    stop = asyncio.Event()
+    async with aiohttp.ClientSession(connector=connector) as session:
+        tasks: list[asyncio.Task[None]] = []
+        for spec in args.scale or ():
+            role, size, at = parse_scale(spec)
+            tasks.append(
+                asyncio.create_task(fire_scale(session, writer, t0, role, size, at, args))
+            )
+        if args.metrics_interval > 0:
+            tasks.append(
+                asyncio.create_task(
+                    sample_metrics(
+                        session, writer, t0, args.metrics_interval, args.endpoint, stop
+                    )
+                )
+            )
+
+        inflight: list[asyncio.Task[None]] = []
+        worst_lag = 0.0
+        for index, t_arrival in enumerate(arrivals):
+            delay = t_arrival - (time.monotonic() - t0)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            else:
+                worst_lag = max(worst_lag, -delay)
+            prompt = build_prompt(args.prompt_tokens, rng)
+            inflight.append(
+                asyncio.create_task(
+                    one_request(
+                        session, writer, t0, f"r{index:06d}", t_arrival, prompt, args
+                    )
+                )
+            )
+        if worst_lag > 0.05:
+            print(
+                f"[warn] generator fell behind the trace by up to {worst_lag:.3f}s; "
+                "this run may measure the client, check t_sent - t_arrival",
+                file=sys.stderr,
+            )
+        print(f"[replay] all {len(arrivals)} requests sent, draining", file=sys.stderr)
+        await asyncio.gather(*inflight)
+        await asyncio.gather(*[t for t in tasks if not t.done()])
+        stop.set()
+    writer.close()
+    print(f"[replay] wrote {args.out}", file=sys.stderr)
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--endpoint", default="http://127.0.0.1:8000")
+    p.add_argument("--model", required=True, help="served model name")
+    p.add_argument("--model-path", default=None, help="full model id for the record")
+    p.add_argument("--system", required=True,
+                   choices=["colocated", "pd", "afd", "afd_elastic"])
+    p.add_argument("--topology", default="", help="e.g. attention=2,ffn=2")
+    p.add_argument("--rate", type=float, default=4.0, help="Poisson arrivals per second")
+    p.add_argument("--duration", type=float, default=300.0)
+    p.add_argument("--trace", default=None, help="file of arrival times, overrides --rate")
+    p.add_argument("--prompt-tokens", type=int, default=512)
+    p.add_argument("--output-tokens", type=int, default=128)
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--slo-ttft", type=float, default=1.0)
+    p.add_argument("--slo-tpot", type=float, default=0.05)
+    p.add_argument("--scale", action="append",
+                   help="resize mid-run, e.g. ffn:1@120 (repeatable)")
+    p.add_argument("--drain-timeout", type=int, default=600)
+    p.add_argument("--request-timeout", type=float, default=900.0)
+    p.add_argument("--metrics-interval", type=float, default=1.0)
+    p.add_argument("--run-id", default=None)
+    p.add_argument("--notes", default="")
+    p.add_argument("--out", required=True)
+    args = p.parse_args()
+    return asyncio.run(main_async(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
