@@ -1,0 +1,11 @@
+{
+  "case": "hccl-two-process",
+  "experts_moved": 64,
+  "bytes_per_expert": 452984832,
+  "bytes_total": 28991029248,
+  "seconds": 2.02258693985641,
+  "gib_per_s": 13.349240751014054,
+  "seconds_for_64_experts": 2.02258693985641,
+  "bytes_verified": true,
+  "transport_stats": {"seconds": 1.8742593498900533, "bytes": 28991029248.0, "reads": 6144.0}
+}

@@ -1,0 +1,12 @@
+{
+  "case": "peer-hccs",
+  "experts_moved": 64,
+  "bytes_per_expert": 452984832,
+  "bytes_total": 28991029248,
+  "seconds": 2.44684393145144,
+  "gib_per_s": 11.034622867827908,
+  "seconds_for_64_experts": 2.44684393145144,
+  "bytes_verified": true,
+  "devices": [0, 1],
+  "transport_stats": {"seconds": 2.252292557619512, "bytes": 28991029248.0, "reads": 6144.0}
+}

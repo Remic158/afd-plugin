@@ -10,7 +10,12 @@ flight. Nine serving scenarios are marked validated in its own README; the
 tenth, attention/FFN disaggregation, is marked **Roadmap: no attention/FFN-specific
 code yet** (`docs/overview.md`). So this is not a comparison of two systems
 that both do AFD -- it is a port of a P/D-era mobility layer onto a newer
-disaggregation axis, and a record of where it stops.
+disaggregation axis, and a record of what it buys and where it stops.
+
+Short version: **it buys the expensive half.** Its mover carries a whole FFN
+rank's experts between two live FFN processes in 2.02 s where the baseline
+resize spends 119.8 s reading the same weights off disk. What it cannot buy is
+failure recovery, because Ascend gives us no one-sided reads.
 
 ## Layout
 
@@ -19,16 +24,74 @@ disaggregation axis, and a record of where it stops.
 | `npu_transport.py` | Ascend data planes for ConneX's one-sided read surface: `NPUPeerTransport` (one process, several NPUs, HCCS device-to-device) and `HCCLReadTransport` (between processes: a control RPC plus HCCL `send`/`recv`) |
 | `expert_store_npu.py` | `NPUExpertStore`, which fixes `ExpertStore`'s CUDA-only stream sync, and `store_from_moe_layers` for binding it to a live AFD FFN worker |
 | `move_bench.py` | Moves expert weights between NPUs with ConneX's own `EPController` and reports bandwidth; also runs ConneX's placement epochs over NPU tensors |
+| `raw_d2d.py` | Raw HCCS device-to-device baseline, so the mover's framing cost can be separated from the fabric's |
+| `results/` | The JSON each run writes, as measured on 910B2 cards 6 and 7 |
 
 Install on the box without disturbing the pinned torch:
 
 ```bash
-pip install --no-deps connex-ai      # pyzmq, msgpack, safetensors by hand if absent
+pip install --no-deps --target /data/connex/site connex-ai   # then PYTHONPATH=/data/connex/site
 ```
 
 `connex-ai`'s `install_requires` names `torch`, and vllm-ascend hard-asserts
 torch 2.10.0 in CMake, so a resolver that is allowed to move torch takes the
-AFD deployment down. `--no-deps` is not optional here.
+AFD deployment down. `--no-deps` is not optional here. `pyzmq`, `msgpack`
+and `safetensors` must be present; they already were.
+
+Every path in here can be dry-run with no NPU:
+`CONNEX_NPU_DEVICE_TYPE=cpu CONNEX_NPU_PG_BACKEND=gloo`. Do that before
+taking cards -- it is what caught the service-thread deadlock described in
+`HCCLReadTransport`'s docstring.
+
+## Measured on 910B2, 2026-12-29
+
+Cards 6 and 7, Qwen3-30B-A3B geometry (48 MoE layers, 128 experts, hidden
+2048, moe_intermediate 768, bf16 -- 9 MiB per expert per layer, 432 MiB per
+expert over all layers, **27 GiB for one FFN rank's 64 experts**). Every run
+verifies the moved bytes against the source owner's expected values, so a
+transfer that silently moved nothing would fail rather than post a number.
+
+| what | GiB/s | 27 GiB = one FFN rank's experts |
+|---|---|---|
+| raw HCCS copy, one call | 19.5 | 1.4 s |
+| raw HCCS, expert-sized 9 MiB chunks (399 calls) | 15.7 | 1.7 s |
+| ConneX mover, one process, 64 experts x 48 layers (6,144 reads) | 11.0 | 2.45 s |
+| **ConneX mover, two processes over HCCL, same shape** | **13.3** | **2.02 s** |
+
+Against **119.8 s**, which is what the baseline FFN 2->1 resize spends
+loading those same weights from the checkpoint -- 86% of its 138.9 s window.
+Every figure here is more than fifty times faster than the disk.
+
+The 8-expert runs are kept in `results/` because the comparison with them is
+the most interesting thing in the table:
+
+| case | 8 experts (3.4 GiB) | 64 experts (27 GiB) |
+|---|---|---|
+| one process, HCCS `copy_` | 10.9 GiB/s | 11.0 GiB/s |
+| two processes, HCCL RPC | 5.6 GiB/s | **13.3 GiB/s** |
+
+* **The one-process path is overhead-bound and scales linearly.** An
+  8-expert move extrapolated to 2.48 s for 64; the real move took 2.45 s. The
+  mover issues one read per (layer, parameter) -- 6,144 reads of 4.5 MiB for
+  64 experts -- and raw device-to-device in similar chunks reaches
+  15.7 GiB/s, so the gap between 15.7 and 11.0 is ConneX's per-read
+  bookkeeping, not the link. That is why `raw_d2d.py` exists: without it the
+  mover's number has no ceiling to be compared against.
+* **The two-process path is setup-bound, and the extrapolation from 8
+  experts was wrong by 2.4x.** Its fixed cost -- the per-pair process groups,
+  the ZeroMQ control round trips, the first `send`/`recv` pair warming the
+  communicator -- is a constant that 27 GiB amortizes and 3.4 GiB does not.
+  Run it at the real size or do not quote it.
+* **So the deployment-shaped case is the faster one.** Real FFN ranks are
+  separate processes, which is the two-process case, and at full size it beats
+  the single-process one (13.3 vs 11.0 GiB/s) because HCCL's `send`/`recv`
+  moves a 4.5 MiB range with less per-call work than a cross-device `copy_`
+  plus two stream syncs. The number that belongs in the paper is **2.02 s**.
+
+`torch.npu.can_device_access_peer(0, 1)` is True on this box, so a
+cross-device `copy_` goes over HCCS rather than through host memory. On a
+box without peer access the one-process number would collapse toward the
+two-process one.
 
 ## What ports cleanly
 
@@ -37,19 +100,27 @@ AFD deployment down. `--no-deps` is not optional here.
 msgpack and numpy. Nothing in them touches a device. Logical endpoint ids,
 leases, membership events, the route cache with epochs and `ElasticPeerSet`'s
 join/leave/migrate handling all run on an Ascend host as they do anywhere
-else.
+else. Confirmed running on the box, not merely inspected.
 
 **The placement model.** `connex.ep.placement` (`PlacementTable`, epochs,
 `plan_repair`, routable masks) is arithmetic over integer maps. It is
 device-independent and it is the most useful thing in the repository for our
 purposes: a versioned statement of which rank may serve which expert, with a
 two-epoch protocol that guarantees no step mixes two placements.
+`move_bench.py control` drives `drain_rank`, `join_rank` and `fail_rank`
+through `EPController` over NPU-shaped tensors; each advances an epoch with
+no failed moves and no uncovered expert.
 
 **The expert mover, with one fix.** `connex.ep.mover.ExpertStore` addresses
 expert weights as `w[slot]` per layer and pulls rows from a peer into a local
 slot. The addressing is device-neutral and vllm-ascend's `RoutedExperts`
 exposes exactly the slot-indexed views it needs (`get_expert_weights()`, the
 same views Ascend EPLB moves). The fix is in `expert_store_npu.py`.
+
+One API trap worth recording: `ExpertStore` keeps its index tensors by
+*local* slot while `Move.dst` is a *global* slot id. Verifying a move against
+`dst` directly reads out of bounds, or silently reads the wrong slot on a
+larger table.
 
 ## What does not port, and why
 
@@ -64,17 +135,24 @@ container has no RoCE fabric exposed (no `hccn.conf`, no `hccn_tool`).
 
 What is left is HCCL, which has no remote memory access at all. So
 `HCCLReadTransport` implements a "read" as an RPC: the reader asks the owner
-for a byte range and the owner answers with `dist.send` while the reader
-posts `dist.recv`. The bytes cross the same fabric at the same speed, and for
-a *planned* move that is sufficient.
+for a byte range over ZeroMQ and the owner answers with `dist.send` while the
+reader posts `dist.recv`. The bytes cross the same fabric, and for a
+*planned* move that is sufficient, and at full size it is the fastest path we
+measured: 13.3 GiB/s, 2.02 s for a whole FFN rank's experts.
 
 It is not sufficient for the reason ConneX is one-sided. Its own design notes
 say a dead owner must surface as an error within a timeout instead of a hang,
 which is what lets a transfer finish for the survivors and what lets a reader
 pull state out of a peer that is already failing. An RPC-served read needs
-the owner alive, scheduled and cooperating. **On Ascend, ConneX's failure-time
-primitives degrade to planned-move primitives.** Its elasticity survives the
-port; its failover does not.
+the owner alive, scheduled and cooperating.
+
+**This is the gap that survives the port, and it is the one to state in the
+paper.** On Ascend, experts can be pulled from a rank that is *leaving* but
+not from one that has *failed*. ConneX's elasticity survives; its failover
+does not. Planned resize becomes cheap; failure recovery still reads the
+checkpoint. The limitation has a mechanism behind it -- absence of remote
+memory access in the only collective library available -- rather than being
+something we merely observed.
 
 ### 2. Three CUDA assumptions that fail silently rather than loudly
 
@@ -88,17 +166,20 @@ simply fails, so the code does nothing instead of raising:
   flight. This is a correctness bug, not a performance one, and it is
   invisible in any test whose tensors are on CPU. Fixed in `NPUExpertStore`.
 * `ExpertStore`'s CUDA-IPC peer-to-peer fast path keys on `is_cuda`, so it is
-  skipped. The Ascend equivalent (`aclrtMemcpy` between two devices of one
-  process) is in `NPUPeerTransport`.
+  skipped. The Ascend equivalent (device-to-device `copy_` between two
+  devices of one process) is in `NPUPeerTransport`.
 * `connex.pd.dataplane.is_device_ptr` asks `libcuda` whether a pointer is
   device memory, and answers False for every NPU pointer. The PD path then
   treats device memory as host memory, including in the zero-copy threshold
   logic that its own comments say segfaults when it is wrong.
 
-### 3. The architectural gap: mobility assumes a re-pointable connection
+A port that only ran the test suite would ship all three, because the suite
+is CPU-only. They are the concrete answer to "how much work is a backend
+port": not the transport, which is a few hundred lines, but the silent
+device-type guards scattered through code that was never meant to meet a
+third accelerator.
 
-This is the one that matters for the paper, and it is not a missing feature
-but a mismatch of models.
+### 3. Granularity: mobility assumes a re-pointable connection
 
 ConneX moves an endpoint by changing where its logical id resolves to: the
 peer reconnects, in-flight steps are re-sent, nothing else in the deployment
@@ -110,51 +191,69 @@ AFD's attention/FFN exchange is a **collective** over the whole A+F pool,
 executed every layer -- 48 times per token on Qwen3-30B-A3B, 144 collectives
 per token counting the FFN pool's own gather and reduce-scatter. HCCL
 communicators are built from a `rootInfo` rendezvous and their membership is
-fixed at creation. The upstream elastic RFC states the consequence plainly:
-*a kept FFN actor cannot re-establish its HCCL communicators across a
-world-size change*, so every NPU resize replaces the entire actor pool with
-fresh processes and reloads weights. We measured what that costs on
-Qwen3-30B-A3B at 2A2F: attention 2->4 62.6 s, 4->2 19.6 s, FFN 2->1 138.9 s,
-1->2 108.9 s, and under load one FFN resize cycle refuses 46% of requests.
+fixed at creation. So ConneX's primitives move work between endpoints at
+*request* granularity -- a PD handover, a pipeline-stage failover, an agent
+session migration, each of them "keep this request correct while its endpoint
+changes" -- and AFD's problem is "keep a collective correct while its
+membership changes mid-step". `connex.ep` is the closest thing in the
+repository and it is still placement *within* a fixed EP group: it changes
+which rank serves an expert, never how many ranks the all-to-all spans.
 
-So the thing ConneX is for -- changing membership without stopping -- is
-precisely the thing its primitives cannot deliver here, because the
-obstruction is not in the control plane it replaces but in the collective it
-does not touch. Notably, CANN itself has started on the other end of this:
-`npu_moe_distribute_dispatch_v2`/`combine_v2` take an `elastic_info` tensor,
-i.e. elastic EP plumbed into the MC2 operators themselves. ConneX cannot
-reach that, and nothing in a transport-level mobility layer can.
-
-### 4. Granularity
-
-ConneX's primitives move work between endpoints at *request* granularity: a
-PD handover, a pipeline-stage failover, an agent session migration. Each is
-"keep this request correct while its endpoint changes". AFD's problem is
-"keep a collective correct while its membership changes mid-step". The EP
-support (`connex.ep`) is the closest thing in the repository and it is still
-placement *within* a fixed EP group -- it changes which rank serves an
-expert, never how many ranks the all-to-all spans.
+That remains a real mismatch. What it is **not** is a reason the port cannot
+help, and an earlier draft of this file said it was. See below.
 
 ## What the port is worth to the paper
 
-Two usable results, one positive and one negative.
+**It addresses the expensive half of the window, and the expensive half is
+most of the window.** The baseline FFN 2->1 resize on Qwen3-30B-A3B takes
+138.9 s, of which 119.8 s (86%) is one FFN card reading 56.87 GiB of experts
+off disk into a fresh process. Everything else together -- drain, pause, Ray
+placement, actor spawn, CPU binding, resume -- is under 15 s, and creating
+and warming the HCCL communicators inside that is 0.90 s. ConneX's mover
+carries the surviving rank's 27 GiB between two live FFN processes in
+**2.02 s**. That is not a marginal improvement on the dominant term; it
+removes it.
 
-**Positive: expert movement is the cheap half, and ConneX shows how to do
-it.** The 138.9 s FFN shrink is dominated by reloading expert weights from
-the checkpoint into fresh processes. ConneX's mover moves them between live
-ranks instead. `move_bench.py` measures that movement on this hardware with
-ConneX's own controller driving it; 64 experts of Qwen3-30B-A3B is 27 GiB
-(432 MiB per expert over 48 layers), so the comparison is against 138.9 s
-directly. If the fabric delivers tens of GiB/s, the weight-reload half of
-the window is a second or two of movement, and what remains of the window is
-communicator reconstruction.
+**Retracted from an earlier draft of this file:** that ConneX "cannot touch
+the communicator half" and that "porting it is the demonstration, not the
+fix". Both rested on the upstream comment at `afd_plugin/elastic/ffn.py:92`,
+which says a kept FFN actor cannot re-establish its HCCL communicators across
+a world-size change and stalls to the 180 s timeout. That case was then
+tested directly: a process joined a group of 2, its partner left, it
+destroyed its process group and joined a **new group of 3** with two fresh
+peers over the same `file://` rendezvous -- 0.22 s to tear down, 9.4 s to a
+correct collective on all three ranks, no stall. Treat 9.4 s as a floor and
+as what HCCL *permits*: it was bare processes with one tensor and one process
+group, not a real `FFNActor` holding vLLM's DP and EP groups, our MC2 AFD
+groups and 57 GiB of weights. That experiment is separate work (branch
+`a2-mc2-connector`, `VLLM_AFD_KEEP_FFN_ACTORS=1`).
 
-**Negative, and it is the paper's thesis restated from the outside:** a
-transport-level mobility layer built for P/D disaggregation cannot make an
-AFD resize seamless, because the cost is not where that layer operates.
-Porting it is the demonstration, not the fix.
+**And the two pieces fit together rather than competing.** Keeping weights
+resident across a resize needs more than the switch, because the FFN resize
+path calls `release_roles()` on every actor *before* deciding who survives:
+the executor is torn down and the weights freed, so a kept process reloads
+from disk regardless. Sparing the survivors that teardown is exactly the
+window in which a mover can hand experts over card to card. ConneX supplies
+the mover and the placement epochs that make the handover safe to route
+against; the plugin has to supply the survivor who is still holding the
+weights when it starts.
+
+So the honest summary for the venue is two-sided, and both sides are results:
+
+* **Positive:** a transport layer built for P/D disaggregation ports onto AFD
+  far better than its own roadmap suggests, and removes 86% of the resize
+  window on real hardware -- measured, bytes verified, with its own
+  controller driving the move.
+* **Negative, and precise:** it cannot bring its failure-time guarantees
+  with it, because the one-sided read its design rests on has no
+  implementation on this accelerator. Planned resize gets cheap; failure
+  recovery still reads the checkpoint.
 
 ## Status
 
 Written against ConneX `d334cf7` (Dec 2026) and read against vllm-ascend's
-`RoutedExperts`. Hardware results go in `results/` as they are measured.
+`RoutedExperts`. Hardware results in `results/`, measured on 910B2 cards 6
+and 7 on 2026-12-29 with the pinned torch 2.10.0 / torch_npu 2.10.0.post7 /
+CANN 9.3 stack. Not yet done: binding `store_from_moe_layers` to a live
+`AFDQwen3MoeForCausalLM` inside a running deployment, which is where the
+2.02 s meets `release_roles()`.

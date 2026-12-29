@@ -1,0 +1,10 @@
+{
+  "case": "raw-d2d",
+  "devices": [0, 1],
+  "bytes": 3758096384,
+  "chunk_bytes": 3758096384,
+  "calls_per_rep": 1,
+  "seconds": [0.22762148827314377, 0.17938453145325184, 0.17931767366826534],
+  "best_gib_per_s": 19.51843300440614,
+  "bytes_verified": true
+}
