@@ -44,11 +44,21 @@ def ttft(rec: dict[str, Any]) -> float | None:
 
 
 def tpot(rec: dict[str, Any]) -> float | None:
-    """Mean inter-token time. Needs two tokens; one token has no spacing."""
+    """Mean inter-token time, excluding the final gap.
+
+    The last two tokens arrive together: the engine finishes the request and
+    the stream closes in the same breath, so the final gap is around a
+    millisecond rather than a step. Averaging it in understates TPOT by one
+    step divided by the number of gaps -- 3% at 32 output tokens, and 16% at
+    8, which is large enough to read as a real difference between conditions.
+    So the final gap is dropped and the rest averaged.
+
+    Needs three tokens: with two there is one gap and it is the dropped one.
+    """
     times = rec.get("token_times") or []
-    if len(times) < 2:
+    if len(times) < 3:
         return None
-    return (times[-1] - times[0]) / (len(times) - 1)
+    return (times[-2] - times[0]) / (len(times) - 2)
 
 
 def lag(rec: dict[str, Any]) -> float | None:
@@ -70,9 +80,8 @@ def meets_slo(rec: dict[str, Any], slo: dict[str, float]) -> bool:
     if first is None or first > slo["ttft_s"]:
         return False
     per_token = tpot(rec)
-    if per_token is not None and per_token > slo["tpot_s"]:
-        return False
-    return True
+    # A request too short to have a TPOT is judged on its TTFT alone.
+    return per_token is None or per_token <= slo["tpot_s"]
 
 
 class Run:
@@ -90,7 +99,9 @@ class Run:
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
-                    print(f"{path}:{line_no}: unreadable line, skipped", file=sys.stderr)
+                    print(
+                        f"{path}:{line_no}: unreadable line, skipped", file=sys.stderr
+                    )
                     continue
                 kind = rec.get("type")
                 if kind == "run":
@@ -126,8 +137,10 @@ class Run:
                     None,
                 )
                 if match is None:
-                    print(f"{self.path}: scale_end with no begin at t={event.get('t')}",
-                          file=sys.stderr)
+                    print(
+                        f"{self.path}: scale_end with no begin at t={event.get('t')}",
+                        file=sys.stderr,
+                    )
                     continue
                 open_events.remove(match)
                 out.append(
@@ -141,8 +154,10 @@ class Run:
                     }
                 )
         for leftover in open_events:
-            print(f"{self.path}: resize never finished, began t={leftover.get('t')}",
-                  file=sys.stderr)
+            print(
+                f"{self.path}: resize never finished, began t={leftover.get('t')}",
+                file=sys.stderr,
+            )
         return out
 
     def summary(self) -> dict[str, Any]:
@@ -171,7 +186,9 @@ class Run:
             "output_tokens": sum(r.get("output_tokens") or 0 for r in ok),
             "throughput_rps": len(ok) / duration if duration else math.nan,
             "goodput_rps": len(good) / duration if duration else math.nan,
-            "slo_attainment": len(good) / len(self.requests) if self.requests else math.nan,
+            "slo_attainment": len(good) / len(self.requests)
+            if self.requests
+            else math.nan,
             "client_lag_p99": lag_p99,
             "client_lag_ok": bool(lag_p99 <= LAG_P99_REJECT_S)
             if not math.isnan(lag_p99)
@@ -207,9 +224,13 @@ class Run:
                     "t": round(index * bucket, 3),
                     "requests": slot["n"],
                     "goodput_rps": slot["good"] / bucket,
-                    "slo_attainment": slot["good"] / slot["n"] if slot["n"] else math.nan,
+                    "slo_attainment": slot["good"] / slot["n"]
+                    if slot["n"]
+                    else math.nan,
                     "ttft_p90": quantile(slot["ttfts"], 0.90),
-                    "in_resize": any(w["t_begin"] <= t_mid <= w["t_end"] for w in windows),
+                    "in_resize": any(
+                        w["t_begin"] <= t_mid <= w["t_end"] for w in windows
+                    ),
                 }
             )
         return out
@@ -224,8 +245,12 @@ def fmt(value: Any) -> str:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("runs", nargs="+")
-    p.add_argument("--series", type=float, default=None,
-                   help="emit a per-bucket time series of this many seconds")
+    p.add_argument(
+        "--series",
+        type=float,
+        default=None,
+        help="emit a per-bucket time series of this many seconds",
+    )
     p.add_argument("--json", action="store_true", help="machine-readable output")
     args = p.parse_args()
 
@@ -256,18 +281,24 @@ def main() -> int:
         print(f"\n== {s['run_id']} ==")
         print(f"  system           {s['system']}  {s['topology']}")
         print(f"  requests         {s['requests']}  {s['statuses']}")
-        print(f"  TTFT p50/90/99   {fmt(s['ttft_p50'])} / {fmt(s['ttft_p90'])} / "
-              f"{fmt(s['ttft_p99'])} s")
+        print(
+            f"  TTFT p50/90/99   {fmt(s['ttft_p50'])} / {fmt(s['ttft_p90'])} / "
+            f"{fmt(s['ttft_p99'])} s"
+        )
         print(f"  TPOT p50/99      {fmt(s['tpot_p50'])} / {fmt(s['tpot_p99'])} s")
         print(f"  throughput       {fmt(s['throughput_rps'])} req/s")
         print(f"  goodput          {fmt(s['goodput_rps'])} req/s")
         print(f"  SLO attainment   {fmt(s['slo_attainment'])}")
         if not s["client_lag_ok"]:
-            print(f"  ** client lag p99 {fmt(s['client_lag_p99'])} s -- this run may "
-                  "measure the generator, not the server")
+            print(
+                f"  ** client lag p99 {fmt(s['client_lag_p99'])} s -- this run may "
+                "measure the generator, not the server"
+            )
         for w in s["windows"]:
-            print(f"  resize {w['role']} -> {w['to_size']}: {w['seconds']:.1f} s "
-                  f"(http {w['http_status']})")
+            print(
+                f"  resize {w['role']} -> {w['to_size']}: {w['seconds']:.1f} s "
+                f"(http {w['http_status']})"
+            )
     return 0
 
 
