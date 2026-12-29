@@ -140,7 +140,12 @@ class MC2TransferState(AFDTransferState):
     Attributes:
         batch_size: Rows this rank handed to dispatch, placeholder included.
         h: Hidden size of the exchanged rows.
-        active_rows: Rows this rank actually received from its peers.
+        active_rows: Rows this rank actually received from its peers, or -1
+            while unresolved. Reading it costs a device synchronization, so it
+            is resolved on demand by ``resolve_active_rows`` rather than at
+            dispatch time -- see that method for why graph capture needs this.
+        expert_token_nums: Dispatch's per-expert receive counts, which
+            ``active_rows`` is the sum of.
         expert_ids: Destination labels passed to dispatch; combine must be
             given the same tensor.
         expert_scales: Per-row combine weights, unit weight for a pure
@@ -155,13 +160,33 @@ class MC2TransferState(AFDTransferState):
 
     batch_size: int = 0
     h: int = 0
-    active_rows: int = 0
+    active_rows: int = -1
+    expert_token_nums: torch.Tensor | None = None
     expert_ids: torch.Tensor | None = None
     expert_scales: torch.Tensor | None = None
     assist_info: torch.Tensor | None = None
     ep_recv_counts: torch.Tensor | None = None
     expand_scales: torch.Tensor | None = None
     expand_x: torch.Tensor | None = None
+
+    def resolve_active_rows(self) -> int:
+        """Materialize the received row count, caching it on the state.
+
+        Summing ``expert_token_nums`` and reading it back is a device
+        synchronization and a data-dependent value, so it must happen outside
+        a captured graph. Only the FFN side needs the number -- to slice its
+        received rows out of the dispatch buffer -- and the FFN side runs the
+        connector loop rather than a captured forward, so here is the right
+        place for it. An Attention rank never calls this and so never pays it.
+        """
+        if self.active_rows < 0:
+            if self.expert_token_nums is None:
+                raise RuntimeError(
+                    "MC2 transfer state has no receive counts to resolve; "
+                    "resolve_active_rows ran before its dispatch"
+                )
+            self.active_rows = int(self.expert_token_nums.sum().item())
+        return self.active_rows
 
 
 class MC2AFDConnector(CAMP2pAFDConnector):
@@ -317,19 +342,25 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             expert_token_nums_type=EXPERT_TOKEN_NUMS_TYPE,
         )
         expand_x, _dynamic_scales, assist, expert_token_nums, ep_recv = outputs[:5]
-        if ubatch_idx not in self._stage_states:
+        # Neither the log nor the row count may be materialized here. Both call
+        # Tensor.item() on a dispatch output, and this function is inside the
+        # Attention rank's captured forward: TorchDynamo refuses a
+        # logging.Logger call outright ("logging.Logger method not supported
+        # for non-export cases") and turns .item() into a data-dependent value
+        # that capture cannot bound. The count is only ever read on the FFN
+        # side, outside any captured graph, so it is left to
+        # resolve_active_rows().
+        if not torch.compiler.is_compiling() and ubatch_idx not in self._stage_states:
             logger.info(
-                "MC2 first dispatch on stage %d: sent %d rows to expert %d, "
-                "received %d",
+                "MC2 first dispatch on stage %d: sent %d rows to expert %d",
                 ubatch_idx,
                 rows,
                 dest_expert,
-                int(expert_token_nums.sum().item()),
             )
         state = MC2TransferState(
             batch_size=rows,
             h=int(rows_in.shape[-1]),
-            active_rows=int(expert_token_nums.sum().item()),
+            expert_token_nums=expert_token_nums,
             expert_ids=expert_ids,
             expert_scales=expert_scales,
             assist_info=assist,
@@ -370,7 +401,10 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             raise RuntimeError(
                 "MC2 connector cannot combine before the matching dispatch ran",
             )
-        logger.debug("MC2 combine on stage %d: %d rows", ubatch_idx, payload.shape[0])
+        if not torch.compiler.is_compiling():
+            logger.debug(
+                "MC2 combine on stage %d: %d rows", ubatch_idx, payload.shape[0]
+            )
         result = self._npu_ops.npu_moe_distribute_combine_v2(
             expand_x=payload,
             expert_ids=state.expert_ids,
@@ -473,16 +507,17 @@ class MC2AFDConnector(CAMP2pAFDConnector):
             dest_expert=self.ffn_size + (self.role_rank % self.attn_size),
             ubatch_idx=ubatch_idx,
         )
+        active_rows = state.resolve_active_rows()
         metadata = AFDTransferMetadata.create_ffn_metadata(
             layer_idx=layer_idx,
             stage_idx=ubatch_idx,
             # ``seq_lens`` must stay positive even on a step where this FFN
             # rank was routed nothing; the payload is sliced by active rows.
-            seq_lens=[max(1, state.active_rows)],
+            seq_lens=[max(1, active_rows)],
         )
         received = cast(torch.Tensor, state.expand_x)
         return AFDA2FTransferPayload(
-            hidden_states=received[: state.active_rows],
+            hidden_states=received[:active_rows],
             context=AFDTransferContext(metadata=metadata, states=state),
         )
 
