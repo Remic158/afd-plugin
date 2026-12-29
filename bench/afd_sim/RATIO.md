@@ -41,6 +41,24 @@ of its measured range are shown, because the level depends on it and the shape d
 top, at both ends of the parameter range.** The deliverable this work was commissioned for
 was a prediction beyond the testbed; the prediction is that there is nothing there to find.
 
+### How far the plateau extends is the soft part of this answer
+
+The per-attention-card cost sets where the decline begins, and the only out-of-sample test of
+it ran optimistic (below: 6:1 under-predicted by 5 to 8 ms). Pushing that cost past the
+measured 5.49 ms pulls the far edge in:
+
+| per-card cost | plateau, within 1.5% of its own peak | 10:1 against the peak |
+|---|---|---|
+| 3.5 ms (optimistic bound) | 6:1 – 12:1 | −0.2% |
+| 5.5 ms (**primary**, measured across boots) | 6:1 – 8:1 | −2.7% |
+| 6.5 ms (beyond anything measured) | 6:1 – 7:1 | −3.9% |
+
+**The near edge does not move and 6:1 stays on the plateau in every case; the far edge moves
+between 7:1 and 12:1.** So "the optimum is at or a little above 6:1" is the robust claim and
+"flat to 10:1" is not. Note the direction of the error: a model that under-predicts the step
+at high A over-states how far the plateau runs, so the conclusion that there is nothing worth
+chasing past the testbed only gets firmer if the model is wrong this way.
+
 ### The testbed stops at 7 cards, not at 7:1
 
 No topology using all eight cards runs here. 7:1 and 4:4 both fail at the first MC2 exchange

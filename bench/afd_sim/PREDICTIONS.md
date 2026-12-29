@@ -159,3 +159,31 @@ Measured attainment is just as sensitive: 0.696 at a 0.9 s bound, 0.854 at 1.0 s
 0.938 at 1.1 s. So an A:F comparison reported as attainment at 1.0 s is reporting
 where the bound happens to fall. Report goodput, or attainment at a bound clear of
 p90, and give the TTFT distribution alongside.
+
+## Pre-registered: the latency floor at one row per card — CONFIRMED
+
+Registered before the run: at one row per attention card the attention rank's combine gap
+between 2:2 and 2:1 would be about 1.4 ms per layer, with the other three windows moving
+under 0.5 ms. The point was to separate a fixed per-collective cost from a per-row one.
+
+| per layer, p50 | 2:2 | 2:1 | gap | predicted |
+|---|---|---|---|---|
+| attention.combine | 4.18 ms | 2.76 ms | **1.42 ms** | ~1.4 ms |
+| ffn.combine | 0.96 ms | 0.86 ms | 0.10 ms | < 0.5 ms |
+| attention.dispatch | 1.22 ms | 1.18 ms | 0.04 ms | < 0.5 ms |
+| ffn.dispatch | 3.20 ms | 3.17 ms | 0.03 ms | < 0.5 ms |
+
+The same gap is 1.53 ms at 16 rows per card, so it narrows 7% over a sixteenfold change in
+rows. **The F > 1 cost is fixed per collective, not per row** — which is what `ffn_pool_s`
+assumes and what `ffn_pool_row_s`, fitted at zero, denies. The per-row alternative is ruled
+out rather than merely unsupported.
+
+It also answers a question the paper would otherwise have to hedge: at one row per card there
+are almost no bytes to move, yet every window is within 0.1 ms of its sixteen-row value. What
+the exchange costs is per-collective launch and synchronization, so the 96 crossings per step
+are the quantity that matters and a faster link would not change the steady state.
+
+Caveat carried from the run: these timers synchronize the device twice per collective, so the
+TPOT they report (0.386 s at 2:2, 0.315 s at 2:1) is inflated and must not be mixed with
+untimed figures. The 71 ms difference between them is 48 layers times the 1.48 ms the timers
+attribute, so they are at least internally consistent.
