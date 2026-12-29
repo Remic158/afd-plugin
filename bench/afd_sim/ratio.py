@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import statistics
 from typing import Any
 
 import analyze
@@ -92,6 +93,40 @@ def sustainable(
     return best
 
 
+def over_seeds(
+    deployment: Deployment, costs: CostModel, args: argparse.Namespace
+) -> dict[str, Any]:
+    """Average the sustainable rate over arrival realizations.
+
+    One realization is not enough: at these rates the seed moves per-card goodput
+    by about 1%, which is the same size as the difference between neighbouring
+    ratios near the optimum. Reporting a single seed invites reading a peak into
+    noise, so the spread is reported beside the mean.
+    """
+    runs = []
+    base = args.seed
+    for index in range(args.seeds):
+        args.seed = base + index * 17
+        found = sustainable(deployment, costs, args)
+        if found:
+            runs.append(found)
+    args.seed = base
+    if not runs:
+        return {
+            "topology": f"{deployment.attention}:{deployment.ffn}",
+            "goodput_rps": 0.0,
+        }
+    out = dict(runs[-1])
+    for key in ("rate_rps", "goodput_rps", "goodput_rps_per_card", "slo_attainment"):
+        out[key] = statistics.mean(r[key] for r in runs)
+    spread = [r["goodput_rps_per_card"] for r in runs]
+    out["goodput_rps_per_card_stdev"] = (
+        statistics.stdev(spread) if len(spread) > 1 else 0.0
+    )
+    out["seeds"] = len(runs)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--costs", required=True)
@@ -114,6 +149,13 @@ def main() -> int:
     parser.add_argument("--max-rate", type=float, default=100.0)
     parser.add_argument("--duration", type=float, default=600.0)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        default=8,
+        help="arrival realizations to average; 1 reports a single seed and its "
+        "noise will swamp differences between neighbouring ratios",
+    )
     args = parser.parse_args()
     with open(args.costs, encoding="utf-8") as fh:
         costs = CostModel.from_json(fh.read())
@@ -126,12 +168,7 @@ def main() -> int:
             args.max_num_batched_tokens,
             args.kv_tokens,
         )
-        print(
-            json.dumps(
-                sustainable(deployment, costs, args)
-                or {"topology": text, "goodput_rps": 0.0}
-            )
-        )
+        print(json.dumps(over_seeds(deployment, costs, args)))
     return 0
 
 

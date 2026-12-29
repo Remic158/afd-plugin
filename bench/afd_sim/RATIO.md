@@ -12,30 +12,50 @@ run it was never fitted on (TTFT p50 within 3 ms, attainment within 3 points) �
 
 ## The answer
 
-**For this configuration the optimum is A:F between 8:1 and 11:1, and it is broad.**
-Per-card goodput at 95% SLO attainment, 128-token prompts and 32-token outputs, TTFT bound
-1.5 s, TPOT bound 0.4 s, `max-num-seqs` 128 per attention card. The per-attention-card cost
-is pinned to the within-boot measurement (see below), whose range is 3.5–4.75 ms per card;
-both ends are shown because the peak's location depends on it:
+**For this configuration per-card goodput plateaus from about 6:1 and stays flat to 10:1.
+The nominal maximum is 7:1 to 8:1, but nothing in that plateau is resolvable** — the mean
+over arrival realizations moves by about as much as the ratios differ from each other.
+Past the plateau the decline is real: 4% by 16:1 and 11–13% by 24:1.
 
-| A:F | sustainable rate | goodput/card at 3.5 ms | at 4.75 ms |
-|---|---|---|---|
-| 4:1 | 25.7 req/s | 5.053 | 5.032 |
-| 6:1 | 38.4 req/s | 5.377 | 5.239 |
-| **7:1** | **44.5 req/s** | **5.394** | **5.235** |
-| 8:1 | 50.4 req/s | 5.413 | **5.292 (peak)** |
-| **11:1** | 67.5 req/s | **5.439 (peak)** | — |
-| 16:1 | 92.7 req/s | 5.232 | 4.901 |
-| 24:1 | 126.7 req/s | 4.877 | — |
+95% SLO attainment, 128-token prompts and 32-token outputs, TTFT bound 1.5 s, TPOT bound
+0.4 s, `max-num-seqs` 128 per attention card, **mean of 8 arrival realizations ± their
+standard deviation**. The per-attention-card cost is pinned to measurement (below); both
+ends of its measured range are shown, because the level depends on it and the shape does not:
 
-7:1 — the largest ratio the 8-card testbed can express — is within 1% of the peak at either
-end of that range. The curve stays within 4% of its peak from 6:1 to 16:1. Sustainable rate
-itself keeps rising with A throughout; it is the per-card figure that turns over.
+| A:F | rate at 3.5 ms | goodput/card | rate at 5.5 ms | goodput/card |
+|---|---|---|---|---|
+| 4:1 | 26.4 req/s | 5.033 ± 0.070 | 26.1 req/s | 4.961 ± 0.053 |
+| 5:1 | 32.9 | 5.228 ± 0.061 | 32.2 | 5.116 ± 0.059 |
+| 6:1 | 39.2 | 5.333 ± 0.065 | 38.1 | 5.179 ± 0.072 |
+| **7:1** | **45.2** | **5.388 ± 0.071** | **43.7** | **5.210 ± 0.058** |
+| 8:1 | 50.9 | 5.383 ± 0.046 | 48.9 | 5.170 ± 0.061 |
+| 9:1 | 56.6 | 5.381 ± 0.062 | 53.8 | 5.120 ± 0.062 |
+| 10:1 | 62.2 | 5.375 ± 0.050 | 58.6 | 5.071 ± 0.035 |
+| 12:1 | 72.8 | 5.315 ± 0.031 | 67.7 | 4.953 ± 0.028 |
+| 16:1 | 92.5 | 5.185 ± 0.047 | 84.1 | 4.708 ± 0.031 |
+| 20:1 | 110.0 | 4.979 ± 0.038 | 97.7 | 4.427 ± 0.027 |
+| 24:1 | 125.9 | 4.792 ± 0.040 | 109.8 | 4.173 ± 0.031 |
+
+**7:1 — the largest ratio the 8-card testbed can express — sits at the top of the plateau
+at both ends of the parameter range.** The deliverable this work was commissioned for was a
+prediction beyond the testbed; the prediction is that there is nothing there to find.
+
+Sustainable rate itself rises with A throughout, roughly 5.8 req/s per added attention card.
+It is only the per-card figure that turns over, so a deployment with cards to spare still
+gains absolute throughput from a higher ratio — it just gains less per card.
 
 Two FFN cards lose about a third of per-card goodput at every ratio (2.45 against 4.29 at
 ratio 2, 3.41 against 4.99 at ratio 4), for the operator-selection reason recorded in the
 project notes: at F > 1 on <= 8 cards with 128 experts, vllm-ascend cannot reach the MC2
 MoE kernel and falls back to all-gather.
+
+### Why a single arrival realization is not enough
+
+An earlier version of this file reported one seed and named a peak from it. At these rates
+the seed moves per-card goodput by about 1%, the same size as the gap between neighbouring
+ratios near the optimum, and the nominal peak wandered between 6:1 and 11:1 across seeds and
+parameter values. `ratio.py` now averages 8 realizations by default and prints their spread;
+`--seeds 1` reproduces the old behaviour and should not be trusted near the optimum.
 
 ## Why it turns over, and a correction
 
@@ -50,12 +70,25 @@ per-attention-card cost have nearly the same signature in a sweep that varies A 
 alone cannot tell them apart, and it split the A-dependence between them (1.28 ms per card
 plus 15.3 µs per FFN row, which at 128 rows per card is another 1.96 ms per card).
 
-The within-boot resize run separates them. Growing attention 2 -> 4 and back inside one boot,
-at F=1, cost 9.5 ms for two cards at 1 request per card and 7 ms at 16 — **about 4.8 and
-3.5 ms per card, and essentially flat in batch.** A per-FFN-row cost would have grown with
-batch, not shrunk. So the A-dependence is a flat per-card cost, the sweep had under-attributed
-it, and once it is pinned there `ffn_row_s` refits to zero with a tight bound: 1.5 µs/row at
-one standard error, so at most about 1.5 ms over the 1,024 rows an 8:1 topology delivers.
+Two runs separate them, and they agree on the shape. The within-boot resize — attention
+2 -> 4 and back, F = 1, inside a single boot — cost 9.5 ms for two cards at 1 request per card
+and 7.0 ms at 16, so **about 4.8 and 3.5 ms per card, essentially flat in batch.** A
+per-FFN-row cost would have grown with batch, not shrunk. The boot sweep out to 6:1 then put
+four topologies on the same curve: at 1 request per card the step runs 206.5, 215.5, 221.0
+and 229.0 ms at A = 2, 4, 5, 6 — a straight line of **5.49 ms per card with residuals under
+1.4 ms**, and 5.09 ms per card at 128 per card.
+
+The same table disposes of the FFN-row question directly. At a fixed 128 requests per
+attention card those four topologies deliver 256, 512, 640 and 768 rows to the one FFN card,
+and the step rises linearly in A rather than superlinearly — which is what a per-FFN-row cost
+would have produced. Pinning the per-card term and refitting puts `ffn_row_s` at zero with
+1.5 µs/row at one standard error, so at most about 1.5 ms over the 1,024 rows at 8:1.
+
+**The two designs disagree on the size, not the shape: 3.5–4.8 ms within one boot against
+5.1–5.5 ms across boots.** The across-boot figure is the one that can absorb a per-boot
+offset correlated with card count, and the within-boot figure is measured over A = 2 -> 4 only.
+Both ends are carried through the sweep above rather than averaged, since neither design
+dominates the other.
 
 With that pin the step at 8:1 is 242.5 ms, made of a 195.8 ms fixed term, 28.0 ms of per-attention-card
 cost, 5.6 ms of rows per attention card (44 µs/row), 0.4 ms of KV, and 12.8 ms of distinct
@@ -67,11 +100,13 @@ the peak. **The peak is therefore set by one quantity: the per-attention-card co
 `ratio.py` reports, for every topology, which load quantities fall outside the calibrated
 range. Beyond 4:1 that is `attention`, `ratio` and `rows_per_attention`.
 
-- **The single assumption the answer rests on is that the per-attention-card cost stays
-  linear in A.** It is measured at A = 2 -> 4 inside one boot; 11:1 asks it to hold to A = 11.
-  If it is superlinear the peak moves in, if sublinear it moves out. Nothing here can tell.
-- The pinned value's own range, 3.5 to 4.75 ms, already moves the peak from 11:1 to 8:1,
-  which is why the answer is quoted as a range rather than a number.
+- **The assumption the answer rests on is that the per-attention-card cost stays linear in
+  A.** It is now measured linear out to A = 6 (residuals under 1.4 ms over four topologies),
+  which covers the whole plateau and the start of the decline. Beyond 12:1 it is
+  extrapolation, so treat the 16:1 to 24:1 rows as the direction of the decline rather than
+  its size.
+- The pinned value's measured range, 3.5 to 5.5 ms, moves the level by about 4% and leaves
+  the plateau where it is, which is why the shape is stated and the peak is not.
 - `ffn_row_s` was the stated weak point in the earlier version and is now bounded small, so
   the 1,024-row extrapolation it worried about no longer carries the result.
 - Nothing here covers F > 2, graph mode, overlap, or a model whose expert count lets the
