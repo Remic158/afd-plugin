@@ -56,6 +56,11 @@ async def one(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if args.ignore_eos:
+        # Fixed output length: otherwise a short completion makes a request
+        # cheaper than its neighbours and the per-step cost is averaged over
+        # unequal work, which a cost model cannot use.
+        body["ignore_eos"] = True
     sent = time.monotonic()
     first: float | None = None
     last: float | None = None
@@ -213,6 +218,8 @@ def main() -> int:
     p.add_argument("--request-timeout", type=float, default=900.0)
     p.add_argument("--cell-timeout", type=float, default=600.0)
     p.add_argument("--notes", default="")
+    p.add_argument("--ignore-eos", action="store_true",
+                   help="generate exactly --output-tokens tokens, EOS or not")
     p.add_argument("--out", required=True)
     args = p.parse_args()
     return asyncio.run(main_async(args))

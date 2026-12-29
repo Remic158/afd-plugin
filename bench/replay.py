@@ -144,6 +144,11 @@ async def one_request(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if args.ignore_eos:
+        # Fixed output length: otherwise a short completion makes a request
+        # cheaper than its neighbours and the per-step cost is averaged over
+        # unequal work, which a cost model cannot use.
+        body["ignore_eos"] = True
     record["t_sent"] = round(time.monotonic() - t0, 6)
     try:
         async with session.post(
@@ -469,6 +474,8 @@ def main() -> int:
                    help="seconds to wait for the engine to empty before starting; 0 skips")
     p.add_argument("--run-id", default=None)
     p.add_argument("--notes", default="")
+    p.add_argument("--ignore-eos", action="store_true",
+                   help="generate exactly --output-tokens tokens, EOS or not")
     p.add_argument("--out", required=True)
     args = p.parse_args()
     return asyncio.run(main_async(args))
