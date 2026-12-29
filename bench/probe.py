@@ -31,11 +31,35 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("aiohttp is required: pip install aiohttp")
 
-WORDS = (
-    "network latency scheduling throughput cluster tensor expert routing cache "
-    "replica kernel pipeline batch token decode prefill attention gateway queue "
-    "bandwidth topology placement migration window drain resume capacity"
-).split()
+WORDS = [
+    "network",
+    "latency",
+    "scheduling",
+    "throughput",
+    "cluster",
+    "tensor",
+    "expert",
+    "routing",
+    "cache",
+    "replica",
+    "kernel",
+    "pipeline",
+    "batch",
+    "token",
+    "decode",
+    "prefill",
+    "attention",
+    "gateway",
+    "queue",
+    "bandwidth",
+    "topology",
+    "placement",
+    "migration",
+    "window",
+    "drain",
+    "resume",
+    "capacity",
+]
 
 
 def build_prompt(approx_tokens: int, rng: random.Random) -> str:
@@ -106,6 +130,12 @@ async def cell(
     prompt_tokens: int,
 ) -> dict[str, Any]:
     """Hold `concurrency` requests in flight for `--per-cell` completions."""
+    # Both counts scale with concurrency. Fixing them instead measures the
+    # first wave only: at 8 and 16 in flight, six completions are six requests
+    # out of one wave, so the tokens counted are identical and the throughput
+    # number stops rising for reasons that have nothing to do with the engine.
+    target = max(args.waves * concurrency, concurrency)
+    warmup = args.warmup_waves * concurrency
     rng = random.Random(args.seed)
     results: list[dict[str, Any]] = []
     failures = 0
@@ -121,8 +151,9 @@ async def cell(
         launch()
     # Warm-up completions are discarded: the first batch pays for any lazy
     # allocation the engine still has to do at this shape.
-    warmup_left = args.warmup
-    while len(results) < args.per_cell:
+    warmup_left = warmup
+    measure_from: float | None = None
+    while len(results) < target:
         done, pending = await asyncio.wait(
             inflight, return_when=asyncio.FIRST_COMPLETED
         )
@@ -133,9 +164,13 @@ async def cell(
                 failures += 1
             elif warmup_left > 0:
                 warmup_left -= 1
+                if warmup_left == 0:
+                    measure_from = time.monotonic()
             else:
+                if measure_from is None:
+                    measure_from = started
                 results.append(outcome)
-            if len(results) + len(inflight) < args.per_cell + concurrency:
+            if len(results) + len(inflight) < target + concurrency:
                 launch()
         if time.monotonic() - started > args.cell_timeout:
             break
@@ -143,7 +178,12 @@ async def cell(
         task.cancel()
     await asyncio.gather(*inflight, return_exceptions=True)
 
-    elapsed = time.monotonic() - started
+    finished_at = time.monotonic()
+    elapsed = finished_at - started
+    # Throughput is tokens from the measured completions over the window they
+    # actually occupied. Charging them for the warm-up's wall clock as well
+    # understates it by the warm-up fraction, which grows with concurrency.
+    measured_s = finished_at - (measure_from if measure_from is not None else started)
     if not results:
         return {
             "concurrency": concurrency,
@@ -154,16 +194,22 @@ async def cell(
         }
     per_token = [r["per_token"] for r in results]
     tokens_out = sum(r["tokens"] for r in results)
+
     return {
         "concurrency": concurrency,
         "prompt_tokens": prompt_tokens,
         "completed": len(results),
+        "target": target,
+        "warmup": warmup,
         "failures": failures,
         "elapsed_s": round(elapsed, 2),
         "per_token_s_p50": round(statistics.median(per_token), 4),
         "per_token_s_mean": round(statistics.fmean(per_token), 4),
         "ttft_s_p50": round(statistics.median(r["ttft"] for r in results), 4),
-        "output_tokens_per_s": round(tokens_out / elapsed, 2),
+        "measured_s": round(measured_s, 2),
+        "output_tokens_per_s": round(tokens_out / measured_s, 2)
+        if measured_s > 0
+        else None,
         # The headline for the simulator: seconds of wall clock per decode step
         # at this batch size. Per-request per-token latency IS the step time
         # when every in-flight request decodes in lockstep, which is what a
@@ -180,12 +226,14 @@ async def main_async(args: argparse.Namespace) -> int:
         "model": args.model,
         "topology": args.topology,
         "output_tokens": args.output_tokens,
-        "per_cell": args.per_cell,
-        "warmup": args.warmup,
+        "waves": args.waves,
+        "warmup_waves": args.warmup_waves,
         "notes": args.notes,
         "cells": [],
     }
-    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as session:
+    async with aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(limit=0)
+    ) as session:
         for prompt_tokens in prompts:
             for concurrency in concurrencies:
                 print(
@@ -210,16 +258,28 @@ def main() -> int:
     p.add_argument("--concurrency", default="1,2,4,8,16")
     p.add_argument("--prompt-tokens", default="128")
     p.add_argument("--output-tokens", type=int, default=32)
-    p.add_argument("--per-cell", type=int, default=8,
-                   help="successful completions to measure per cell")
-    p.add_argument("--warmup", type=int, default=2,
-                   help="completions to discard before measuring")
+    p.add_argument(
+        "--waves",
+        type=int,
+        default=6,
+        help="measured completions per in-flight slot, so a cell at "
+        "concurrency N measures N*waves requests",
+    )
+    p.add_argument(
+        "--warmup-waves",
+        type=int,
+        default=1,
+        help="discarded completions per in-flight slot",
+    )
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--request-timeout", type=float, default=900.0)
     p.add_argument("--cell-timeout", type=float, default=600.0)
     p.add_argument("--notes", default="")
-    p.add_argument("--ignore-eos", action="store_true",
-                   help="generate exactly --output-tokens tokens, EOS or not")
+    p.add_argument(
+        "--ignore-eos",
+        action="store_true",
+        help="generate exactly --output-tokens tokens, EOS or not",
+    )
     p.add_argument("--out", required=True)
     args = p.parse_args()
     return asyncio.run(main_async(args))
