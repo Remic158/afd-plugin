@@ -263,3 +263,34 @@ two-boot mean, 3.35 on the repeat alone):
 not at 3:1. Above 470 would mean the plateau already includes 3:1 and the climb from 2:1 is
 sharper than linear; below 445 would mean the near edge is above 3:1 and 2:1 is not as
 isolated as it looks.
+
+## Outcome: the 3:1 cell — a miss, and it broke monotonicity
+
+Registered 209–212 ms and 453–459 tokens/s per card, with "below 445 would mean the near edge
+is above 3:1". **Measured 222.0 ms and 432.4** — a clear miss on the low side, and past my own
+falsification bound. The near edge of the plateau is between 3:1 and 4:1, not at 3:1.
+
+**But the measured 3:1 step is higher than both 4:1 (214.95 ms, two boots) and 5:1 (219.5 ms)**,
+with fewer cards and fewer rows than either. Nothing in the model, and nothing measured so far,
+makes the step fall as attention cards are added. So one of two things is true:
+
+1. **3:1 was a slow boot.** It is the only cell in the whole curve with no repeat. Fitting the
+   other four A values gives 4.17 ms per card with residuals under 1.6 ms, and 3:1 sits
+   **+9.7 ms above that line**. The 6:1 pair differs by 3.8% (8.5 ms), which is the same order,
+   so a single slow boot is entirely consistent with the spread already on record.
+2. **The step is genuinely non-monotonic in A**, which would make "linear in A" wrong in an
+   interesting way and would need explaining before any of it goes in the paper.
+
+A repeat of 3:1 separates them, and it is the one cell worth asking for. No mechanism is
+offered here for option 2: the one structural difference at A = 3 — that A + F = 4 is the only
+topology where 128 experts divide evenly across the ranks — predicts 3:1 should be *faster*,
+not slower, so it argues against the effect being real rather than for it.
+
+### Correcting the scoring of the two earlier registrations
+
+These two misses are **not** in the same direction, which matters for the diagnosis. At 5:1 the
+measured step was 219.5 against a registered 220–224, so it came in **faster** than predicted —
+the model was pessimistic. At 3:1 it came in 10 ms **slower**. One miss each way, with 3:1 the
+outlier, is what scatter looks like; it is not a systematic optimism that would point at a
+missing term. If the 3:1 repeat lands near 212 ms, the remaining residuals are under 1.6 ms
+across five topologies and there is nothing to diagnose.

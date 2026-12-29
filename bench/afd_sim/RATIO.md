@@ -77,13 +77,22 @@ just `128 x A / (step x (A + 1))` — no fit, no simulator:
 | A:F | step | in flight | tokens/s per card | vs best |
 |---|---|---|---|---|
 | 2:1 | 0.2091 s | 256 | 408.1 | −17.4% |
+| 3:1 | 0.2220 s | 384 | 432.4 | −12.5% |
 | 4:1 | 0.2140 s | 512 | 478.5 | −3.1% |
+| 4:1, repeat | 0.2159 s | 512 | 474.3 | −4.0% |
 | 5:1 | 0.2195 s | 640 | 486.0 | −1.6% |
 | 6:1, first boot | 0.2306 s | 768 | 475.8 | −3.7% |
 | 6:1, repeat | 0.2221 s | 768 | **494.0** | best |
 
-**4:1, 5:1 and 6:1 are flat within the boot spread — 478, 486 and 476–494 — and 2:1 is 15 to
-17% below.** The two 6:1 boots differ by 3.7%, which is the ~5% same-topology spread already
+Means by A: **408.1 / 432.4 / 476.4 / 486.0 / 484.9 tokens/s per card.** So there is a steep
+rise from 2:1 to 4:1 of 17%, then **4:1, 5:1 and 6:1 flat within the boot spread**, and the
+plateau's near edge is bracketed between 3:1 and 4:1 rather than extrapolated.
+
+Two cautions on reading that. **Boot noise is not uniform across topologies**: the 4:1 pair
+differs by 0.9% and the 6:1 pair by 3.8%, so quote the 6:1 mean of 484.9 rather than either
+boot. And **3:1 is the only cell without a repeat and it breaks monotonicity** — its step is
+above both 4:1 and 5:1 with fewer cards and fewer rows, sitting 9.7 ms above the line the other
+four A values fit to within 1.6 ms. Treat the 3:1 figure as provisional; see `PREDICTIONS.md`. The two 6:1 boots differ by 3.7%, which is the ~5% same-topology spread already
 on record, so no interior maximum is resolvable anywhere in that range. The plateau's near
 edge is measured, not modelled, and it lies between 2:1 and 4:1; the widest ratio the hardware
 can form sits on the plateau. **The model is only needed past 6:1**, which is where no
