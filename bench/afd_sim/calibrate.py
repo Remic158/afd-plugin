@@ -78,8 +78,17 @@ def points_from_run(run: analyze.Run) -> list[Point]:
     windows = [(w["t_begin"], w["t_end"]) for w in run.windows()]
     blocked_from = np.sort([r["t_sent"] for r in served] + [b for b, _ in windows])
     blocked_to = np.sort(np.concatenate([first, [e for _, e in windows]]))
-    clean = np.searchsorted(blocked_from, end) == np.searchsorted(
-        blocked_to, start, side="right"
+    # When the engine empties, a request's last two tokens can arrive together,
+    # about a millisecond apart. That gap is not a step, so none of them count.
+    final = np.concatenate(
+        [
+            np.arange(1, len(r["token_times"])) == len(r["token_times"]) - 1
+            for r in served
+        ]
+    )
+    clean = ~final & (
+        np.searchsorted(blocked_from, end)
+        == np.searchsorted(blocked_to, start, side="right")
     )
     started, finished = np.argsort(first), np.argsort(last)
     n_started = np.searchsorted(first[started], middle, side="right")
