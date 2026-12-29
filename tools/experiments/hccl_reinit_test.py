@@ -48,6 +48,9 @@ from pathlib import Path
 
 PHASE1_PORT = 29571
 PHASE2_PORT = 29572
+# Warm-up cycles get their own ports and store files so none of them can be
+# mistaken for either real phase.
+PRIOR_PORT_BASE = 29580
 
 
 def log(role: str, message: str) -> None:
@@ -162,6 +165,17 @@ def main() -> int:
         help="joiner: its rank in the second group",
     )
     parser.add_argument(
+        "--prior-cycles",
+        type=int,
+        default=0,
+        help=(
+            "keeper and partner: join and destroy a group this many times "
+            "before the measured phases, to give the keeper the communicator "
+            "history a real FFNActor has (DP, EP and the MC2 AFD groups) "
+            "before it is asked to re-join"
+        ),
+    )
+    parser.add_argument(
         "--init",
         choices=["tcp", "file"],
         default="tcp",
@@ -183,6 +197,34 @@ def main() -> int:
     partner_gone = rundir / "partner_gone"
 
     log(args.role, f"card {card}, rundir {rundir}")
+
+    # Why --prior-cycles exists. The first version of this test passed: a keeper
+    # that had created exactly ONE process group destroyed it and re-joined a
+    # new, differently sized one in 9.4 s. Inside real vLLM the same move fails
+    # (hcclCommInitRootInfoConfig parameter error, EI0015 "no rank can connect
+    # to the root node"), and it fails from a boot state as well as after a
+    # shrink, so it is not residue from a previous resize. The remaining
+    # difference is communicator *history*: a kept FFNActor has created and
+    # destroyed several groups -- the DP group, the EP group and the MC2 AFD
+    # groups -- before it is asked to re-join. These cycles reproduce that. If
+    # EI0015 appears here, the cause is a process's HCCL history; if it does
+    # not, the cause is the actor's device state instead, and the next place to
+    # look is whether MC2 buffers bound to the old group are still held.
+    for cycle in range(args.prior_cycles):
+        port = PRIOR_PORT_BASE + cycle
+        ok = join_group(
+            args.role,
+            rank=0 if args.role == "keeper" else 1,
+            world=2,
+            port=port,
+            timeout=args.timeout,
+            init=args.init,
+            rundir=rundir,
+        )
+        destroy_group(args.role)
+        log(args.role, f"prior cycle {cycle} {'OK' if ok else 'FAILED'}")
+        if not ok:
+            return 1
 
     if args.role == "partner":
         ok = join_group(
