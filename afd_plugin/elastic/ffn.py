@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import gc
 import logging
 import os
 import sys
@@ -124,6 +125,13 @@ class FFNActor:
             self.executor.shutdown()
             self.executor = None
             if os.environ.get("VLLM_AFD_ABORT_HCCL_ON_RELEASE") == "1":
+                # Collect first. A retired communicator still referenced by a
+                # captured graph or an MC2 window can fault on abort rather
+                # than clean up, and the executor's shutdown only drops the
+                # last Python reference -- it does not run the finalizers.
+                # ``release_link`` collects before ``close()`` for the same
+                # reason.
+                gc.collect()
                 self._abort_hccl_comms()
             cleanup_dist_env_and_memory()
             torch.npu.empty_cache()
