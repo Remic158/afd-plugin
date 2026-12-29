@@ -19,8 +19,9 @@ Past the plateau the decline is real: 4% by 16:1 and 11–13% by 24:1.
 
 95% SLO attainment, 128-token prompts and 32-token outputs, TTFT bound 1.5 s, TPOT bound
 0.4 s, `max-num-seqs` 128 per attention card, **mean of 8 arrival realizations ± their
-standard deviation**. The per-attention-card cost is pinned to measurement (below); both
-ends of its measured range are shown, because the level depends on it and the shape does not:
+standard deviation**. The per-attention-card cost is pinned to measurement (below); both ends
+of its measured range are shown, because the level depends on it and the shape does not. The
+5.5 ms columns are the primary result — see the out-of-range test below:
 
 | A:F | rate at 3.5 ms | goodput/card | rate at 5.5 ms | goodput/card |
 |---|---|---|---|---|
@@ -36,9 +37,41 @@ ends of its measured range are shown, because the level depends on it and the sh
 | 20:1 | 110.0 | 4.979 ± 0.038 | 97.7 | 4.427 ± 0.027 |
 | 24:1 | 125.9 | 4.792 ± 0.040 | 109.8 | 4.173 ± 0.031 |
 
-**7:1 — the largest ratio the 8-card testbed can express — sits at the top of the plateau
-at both ends of the parameter range.** The deliverable this work was commissioned for was a
-prediction beyond the testbed; the prediction is that there is nothing there to find.
+**6:1 — the widest ratio this box can run — is already on the plateau, within noise of its
+top, at both ends of the parameter range.** The deliverable this work was commissioned for
+was a prediction beyond the testbed; the prediction is that there is nothing there to find.
+
+### The testbed stops at 7 cards, not at 7:1
+
+No topology using all eight cards runs here. 7:1 and 4:4 both fail at the first MC2 exchange
+with CANN error 507018, across two prefill budgets (256 and 160, so `global_bs` 2048 and 1280)
+and two HCCL buffer sizes (2048 and 4096 MB), while every topology with A + F <= 7 boots —
+including 4:1 at the same `global_bs` 1280 that 4:4 fails on. So the obstacle is the 8-rank
+group itself, not the batch parameter and not the buffer: **the A2 MC2 dispatch operator will
+not form an 8-rank group on this box.** An earlier note here blamed a `global_bs` limit
+between 1792 and 2048; that was the wrong variable and is withdrawn.
+
+Consequences for everything above: the measured range ends at 6:1, F >= 4 is untestable, and
+**every row from 7:1 down the table is model, not measurement.** That belongs in the paper's
+limitations as a constraint on what the hardware can express, alongside the 256-rows-per-rank
+dispatch cap.
+
+### The one out-of-range test available
+
+5:1 and 6:1 entered neither the fit (2:1, 4:1, 2:2, 4:2) nor the within-boot pin, so with the
+per-card cost pinned to the within-boot 3.5 ms they are a genuine test of extrapolation in A:
+
+| topology | per card | measured | predicted | error |
+|---|---|---|---|---|
+| 5:1 | 1 / 16 / 64 / 128 | 0.221 / 0.226 / 0.228 / 0.234 s | 0.217 / 0.227 / 0.229 / 0.232 s | −4.2 / +0.7 / +0.9 / −2.1 ms |
+| 6:1 | 1 / 16 / 64 / 128 | 0.229 / 0.237 / 0.239 / 0.240 s | 0.221 / 0.230 / 0.232 / 0.235 s | −8.1 / −6.8 / −6.5 / −4.6 ms |
+
+**5:1 holds within 4 ms; 6:1 is under-predicted by 5 to 8 ms, consistently.** That is the
+3.5 ms per-card cost being too small, and it settles the disagreement between the two designs
+in favour of the across-boot value: 5.49 ms per card fits all four topologies with residuals
+under 1.4 ms, and it predicts rather than merely absorbs. **Read the 5.5 ms columns as the
+primary result and the 3.5 ms columns as an optimistic bound.** The plateau is in the same
+place either way.
 
 Sustainable rate itself rises with A throughout, roughly 5.8 req/s per added attention card.
 It is only the per-card figure that turns over, so a deployment with cards to spare still
@@ -84,11 +117,12 @@ and the step rises linearly in A rather than superlinearly — which is what a p
 would have produced. Pinning the per-card term and refitting puts `ffn_row_s` at zero with
 1.5 µs/row at one standard error, so at most about 1.5 ms over the 1,024 rows at 8:1.
 
-**The two designs disagree on the size, not the shape: 3.5–4.8 ms within one boot against
-5.1–5.5 ms across boots.** The across-boot figure is the one that can absorb a per-boot
-offset correlated with card count, and the within-boot figure is measured over A = 2 -> 4 only.
-Both ends are carried through the sweep above rather than averaged, since neither design
-dominates the other.
+**The two designs disagreed on the size, not the shape: 3.5–4.8 ms within one boot against
+5.1–5.5 ms across boots.** The worry about the across-boot figure was that it could absorb a
+per-boot offset correlated with card count. The out-of-range test above answers it: the
+within-boot value under-predicts 6:1 by 5 to 8 ms while the across-boot value fits every
+topology to 1.4 ms, so it is carrying signal rather than offset. Both ends are still carried
+through the sweep, with 5.5 ms as the primary.
 
 With that pin the step at 8:1 is 242.5 ms, made of a 195.8 ms fixed term, 28.0 ms of per-attention-card
 cost, 5.6 ms of rows per attention card (44 µs/row), 0.4 ms of KV, and 12.8 ms of distinct
@@ -106,7 +140,11 @@ range. Beyond 4:1 that is `attention`, `ratio` and `rows_per_attention`.
   extrapolation, so treat the 16:1 to 24:1 rows as the direction of the decline rather than
   its size.
 - The pinned value's measured range, 3.5 to 5.5 ms, moves the level by about 4% and leaves
-  the plateau where it is, which is why the shape is stated and the peak is not.
+  the plateau where it is, which is why the shape is stated and the peak is not. The upper end
+  is the one that predicted 6:1.
+- **Nothing past 6:1 is measurable on this box** (see above), so the plateau's top and its far
+  edge are model output. What is measured is that the step rises linearly in A to A = 6 with no
+  sign of turnover, which is consistent with a plateau beginning there and nothing else.
 - `ffn_row_s` was the stated weak point in the earlier version and is now bounded small, so
   the 1,024-row extrapolation it worried about no longer carries the result.
 - Nothing here covers F > 2, graph mode, overlap, or a model whose expert count lets the
