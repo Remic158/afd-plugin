@@ -365,8 +365,10 @@ async def main_async(args: argparse.Namespace) -> int:
             )
         print(f"[replay] all {len(arrivals)} requests sent, draining", file=sys.stderr)
         await asyncio.gather(*inflight)
-        await asyncio.gather(*[t for t in tasks if not t.done()])
+        # Stop the sampler before waiting on the background tasks: it loops
+        # until this is set, so gathering first deadlocks at the end of a run.
         stop.set()
+        await asyncio.gather(*tasks)
     writer.close()
     print(f"[replay] wrote {args.out}", file=sys.stderr)
     return 0
