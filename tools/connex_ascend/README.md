@@ -256,6 +256,31 @@ the mover and the placement epochs that make the handover safe to route
 against; the plugin has to supply the survivor who is still holding the
 weights when it starts.
 
+**Which direction that is available in, as of 2026-12-29 21:27.** Keeping FFN
+actors alive was then tested inside the real deployment, and the two
+directions do not behave alike:
+
+* **Shrink works.** A kept `FFNActor` re-enters and serves, because no fresh
+  peer has to find it. This is also the direction that matters: it is the
+  138.9 s window, and it is where a survivor needs the leaving rank's 27 GiB.
+* **Grow fails, reproducibly and from a clean boot.** A fresh rank cannot
+  reach a kept rank acting as the `rootInfo` root:
+  `hcclCommInitRootInfoConfig` parameter error, then
+  `EI0015 ... no rank in the communicator can connect to the root node`.
+  Suspected cause is residual HCCL root state in a process that has created
+  and destroyed several communicators (DP, EP, and the MC2 AFD groups), which
+  the bare three-process test never had.
+
+The mover is unaffected on a shrink and blocked on a grow, for a reason worth
+writing down: **on a shrink the whole handover happens inside the pre-resize
+communicator.** Every participant -- the survivor and the rank that is about
+to leave -- is already a member, so the per-pair subgroups can be built
+before the world narrows and no new rendezvous is needed. On a grow the
+receiver is by definition a fresh process that must first join a group with
+the survivor, which is exactly the failing case. So the mover's grow path
+inherits whatever fixes that rendezvous and cannot be designed around it from
+this side.
+
 So the honest summary for the venue is two-sided, and both sides are results:
 
 * **Positive:** a transport layer built for P/D disaggregation ports onto AFD
