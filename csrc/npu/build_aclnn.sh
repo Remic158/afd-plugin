@@ -14,8 +14,15 @@ case "$SOC_VERSION" in
   950|ascend950*|Ascend950*)
     SOC_ARG="ascend950"
     ;;
+  910b|ascend910b*|Ascend910[Bb]*)
+    # The bare string "ascend910b" is not a valid CANN target: CANN normalises it
+    # to "ascend910" and compiles against dav_c100 (the original 910A), which
+    # lacks DataCopyPad GM->UB, CACHE_LINE_SIZE and Barrier(). Name a concrete A2
+    # part so msopgen selects dav_c220.
+    SOC_ARG="ascend910b2"
+    ;;
   *)
-    echo "AFD A2E/E2A custom ACLNN ops are currently built only for Ascend 910C/950; got ${SOC_VERSION}."
+    echo "AFD A2E/E2A custom ACLNN ops are currently built only for Ascend 910B/910C/950; got ${SOC_VERSION}."
     exit 0
     ;;
 esac

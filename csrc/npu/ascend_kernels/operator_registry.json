@@ -13,6 +13,10 @@
       "afd_mega_moe_pull_native",
       "afd_mega_moe_comm"
     ],
+    "ascend910b2": [
+      "a2e",
+      "e2a"
+    ],
     "ascend950": [
       "a2e",
       "e2a"

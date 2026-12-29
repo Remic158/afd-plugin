@@ -64,8 +64,11 @@ if(AFD_SOC_VERSION STREQUAL "910c" OR AFD_SOC_VERSION MATCHES "^ascend910_93")
     "${CMAKE_CURRENT_LIST_DIR}/torch_binding_cam_async.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/torch_binding_mega_moe_pull.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/torch_binding_mega_moe_comm.cpp")
-elseif(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
-  message(STATUS "CAM asynchronous bindings disabled for Ascend 950")
+elseif(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950"
+       OR AFD_SOC_VERSION MATCHES "^[Aa]scend910[Bb]")
+  # A2 takes the same base-sources branch as Ascend 950: no asynchronous CAM
+  # bindings and no mega-MoE, which is all sync CAMP2P needs.
+  message(STATUS "CAM asynchronous bindings disabled for ${AFD_SOC_VERSION}")
 else()
   message(FATAL_ERROR "Unsupported AFD_SOC_VERSION: ${AFD_SOC_VERSION}")
 endif()
