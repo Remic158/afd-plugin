@@ -65,6 +65,13 @@ class AFDEngineCoreActor(DPMoEEngineCoreActor):
             if device_key == "GPU"
             else {"num_gpus": 0, "resources": {device_key: 1}}
         )
+        # An actor that already holds a device bundle knows its own assignment,
+        # and the helper task below would deadlock on it: the task would ask
+        # for a device this very actor is holding, and wait forever.
+        own_ids = assigned_bundle_devices()
+        if own_ids:
+            self._apply_visible_devices(vllm_config, own_ids)
+            return
         ids = ray.get(
             ray.remote(assigned_bundle_devices)
             .options(
@@ -77,6 +84,12 @@ class AFDEngineCoreActor(DPMoEEngineCoreActor):
             )
             .remote()
         )
+        self._apply_visible_devices(vllm_config, ids)
+
+    @staticmethod
+    def _apply_visible_devices(vllm_config: VllmConfig, ids: list[str]) -> None:
+        from vllm.platforms import current_platform
+
         os.environ[current_platform.device_control_env_var] = ",".join(ids)
         parallel = vllm_config.parallel_config
         parallel.assigned_physical_gpu_ids = [int(device) for device in ids]

@@ -140,14 +140,34 @@ def __init__(
             actor_env_vars[device_evar] = ",".join(str(d) for d in physical_gpu_ids)
             runtime_env = RuntimeEnv(env_vars=actor_env_vars)
 
+        # On Ascend the actor must hold its rank's device bundle rather than
+        # the group's spare CPU bundle. torch_npu is already imported by the
+        # time the actor's __init__ runs, and CANN reads
+        # ASCEND_RT_VISIBLE_DEVICES when its libraries load rather than when
+        # aclInit runs -- so Ray's entry value of "" is baked in, and a device
+        # resolved later in __init__ comes too late: every engine core died
+        # with aclInit "Invalid device ID" on 910B2. The uniproc executor runs
+        # the worker in this same process, so the actor really does use that
+        # device and nothing is double-booked. Bundle 0 carries only the
+        # device, hence num_cpus=0.
+        bundle_index = world_size
+        device_options: dict[str, object] = {}
+        if current_platform.device_type == "npu":
+            bundle_index = 0
+            device_options = {
+                "num_cpus": 0,
+                "num_gpus": 0,
+                "resources": {current_platform.ray_device_key: 1},
+            }
         actor = (
             ray.remote(actor_class)
             .options(
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
-                    placement_group_bundle_index=world_size,
+                    placement_group_bundle_index=bundle_index,
                 ),
                 runtime_env=runtime_env,
+                **device_options,
             )
             .remote(
                 vllm_config=dp_vllm_config,
@@ -245,14 +265,34 @@ def scale_up_elastic_ep(
                 + new_local_engines
             )
 
+        # On Ascend the actor must hold its rank's device bundle rather than
+        # the group's spare CPU bundle. torch_npu is already imported by the
+        # time the actor's __init__ runs, and CANN reads
+        # ASCEND_RT_VISIBLE_DEVICES when its libraries load rather than when
+        # aclInit runs -- so Ray's entry value of "" is baked in, and a device
+        # resolved later in __init__ comes too late: every engine core died
+        # with aclInit "Invalid device ID" on 910B2. The uniproc executor runs
+        # the worker in this same process, so the actor really does use that
+        # device and nothing is double-booked. Bundle 0 carries only the
+        # device, hence num_cpus=0.
+        bundle_index = world_size
+        device_options: dict[str, object] = {}
+        if current_platform.device_type == "npu":
+            bundle_index = 0
+            device_options = {
+                "num_cpus": 0,
+                "num_gpus": 0,
+                "resources": {current_platform.ray_device_key: 1},
+            }
         actor = (
             ray.remote(actor_class)
             .options(
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
-                    placement_group_bundle_index=world_size,
+                    placement_group_bundle_index=bundle_index,
                 ),
                 runtime_env=runtime_env,
+                **device_options,
             )
             .remote(
                 vllm_config=dp_vllm_config,
