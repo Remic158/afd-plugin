@@ -24,6 +24,9 @@ prefill and the engine's own limits, and writes the harness's run format, so
 `analyze.py` scores simulated and measured runs with the same code.
 
 Stage times add because the measured deployment does not overlap microbatches.
+Per-role timers at 2:2 confirm it: each role sits inside its own collective
+waiting for the other, so neither overlaps the other's work. Measured, not
+assumed.
 `Pipeline.OVERLAP` takes the slowest stage instead, which is the model of
 arXiv 2601.21351; it covers saturated throughput only.
 
