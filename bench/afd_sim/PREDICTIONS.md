@@ -40,3 +40,30 @@ rows and then stop rising; the cause is unknown.
 The rise from N=16 to N=128 is the test, because a boot offset cancels in it:
 about 9 ms if Attention pays, about 20 ms if FFN pays. The N=1 values lean on a
 3 ms cost per Attention card that 4:1 against 2:1 cannot tell from boot drift.
+
+## First held-out topology that worked: 4:2
+
+Fitted on 2:1, 4:1 and 2:2 only, then asked for 4:2, which the fit had never
+seen. Step time in seconds, N requests per Attention card:
+
+| N | predicted | measured | error |
+|---|---|---|---|
+| 1 | 0.2702 | 0.2683 | +1.9 ms |
+| 16 | 0.2714 | 0.2710 | +0.4 ms |
+| 128 | 0.2801 | 0.2774 | +2.7 ms |
+
+Under 1%, and inside the 10-13 ms a boot drifts. The form used was: a constant,
+a cost per Attention card, a fixed cost when F > 1, rows per Attention card, rows
+per FFN card, and a saturating term within the first few rows that applies only
+at F = 1.
+
+What this does and does not show. 4:2 is a card-count combination the fit had not
+seen, so it tests that the Attention and FFN terms separate rather than trading
+off against each other. It is not a test of extrapolation past the testbed: A = 4
+appears in 4:1 and F = 2 in 2:2, and the ratio 2 sits between the ratios fitted.
+Only 7:1 tests the region the paper needs. Adding 4:2 to the fit moves the 7:1
+prediction by 1 ms, so the two card counts are not fighting each other.
+
+The saturating F = 1 term is an empirical shape with no mechanism behind it. The
+box thread has since shown the effect is absent at both 2:2 and 4:2, so it needs
+a single FFN card and does not depend on the Attention count.
