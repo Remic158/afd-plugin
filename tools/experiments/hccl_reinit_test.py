@@ -28,6 +28,32 @@ minutes to avoid something avoidable, and keeping weights resident across a
 resize becomes a mechanism rather than a hope. If it stalls, the blocker is real
 at the HCCL level and the mechanism has to work around it instead.
 
+WHAT SIX ARMS OF THIS TEST ESTABLISHED (2026-12-29, 8x 910B2, CANN 9.3.0.P253)
+
+Every arm PASSED, so none of them reproduces the deployment's failure:
+
+  --prior-cycles 0 / 2 / 4        communicator history
+  --host 127.0.0.1 / 172.17.0.3   loopback vs the container's own address
+  --concurrent-groups 3           several comms on one device, destroyed together
+  --buffer-mb 2048                the HcclCommInitRootInfoConfig path
+
+The test also reaches zero communicators in every arm, because destroy_group()
+calls destroy_process_group() with no argument, which takes the default world
+group too -- the same thing cleanup_dist_env_and_memory() does in the actor
+(verified in the vLLM 0.32 tree we run: destroy_distributed_environment calls
+torch.distributed.destroy_process_group() unqualified). So "the kept process
+holds no communicator" is necessary-looking but NOT sufficient.
+
+What the deployment does and this test cannot: the real failure's plog says HCCP's
+host-side socket control block is gone (`RsPeerGetIfnum: gRsCb is NULL`), so
+GetLocalHostIP fails, so the rootInfo published carries `server[0.0.0.0]`, so no
+peer can dial the root and its topo-exchange server times out after 120 s. In
+this test GetLocalHostIP never appears in the plog at all, which at the default
+log level means it was called and succeeded. So whatever empties gRsCb lives in
+executor.shutdown() or around it, not in the distributed teardown a bare process
+can imitate. Do not spend more box time varying this test; log a real release at
+ASCEND_GLOBAL_LOG_LEVEL=1 instead.
+
 Run (three terminals or three background shells, same box):
 
     python3 hccl_reinit_test.py keeper  --rundir /tmp/hccl-reinit
@@ -76,6 +102,8 @@ def join_group(
     timeout: float,
     init: str = "tcp",
     rundir: Path | None = None,
+    host: str = "127.0.0.1",
+    buffer_mb: int | None = None,
 ):
     """Create a fresh process group and prove it works with one all_reduce."""
     import torch
@@ -88,8 +116,21 @@ def join_group(
         assert rundir is not None
         init_method = f"file://{rundir / f'rendezvous_{port}'}"
     else:
-        init_method = f"tcp://127.0.0.1:{port}"
+        init_method = f"tcp://{host}:{port}"
     log(role, f"init_process_group rank={rank} world={world} via {init_method}")
+    # The plugin's connectors pass hccl_buffer_size, which selects
+    # HcclCommInitRootInfoConfig over the plain rootInfo init. The Config
+    # variant is the one the failing deployment dies in, so the bare test needs
+    # to be able to take it. Measured: with options a bare keeper DOES take it
+    # (topoinfo_exchange and RootInfoConfig appear in its plog) and succeeds
+    # anyway, so the Config path alone does not break a kept process.
+    options = None
+    if buffer_mb is not None:
+        import torch_npu
+
+        options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+        options.hccl_config = {"hccl_buffer_size": buffer_mb}
+        log(role, f"passing hccl_buffer_size={buffer_mb} MB")
     start = time.monotonic()
     dist.init_process_group(
         backend="hccl",
@@ -97,6 +138,7 @@ def join_group(
         rank=rank,
         world_size=world,
         timeout=__import__("datetime").timedelta(seconds=timeout),
+        pg_options=options,
     )
     log(role, f"init_process_group returned in {time.monotonic() - start:.2f}s")
 
@@ -112,7 +154,56 @@ def join_group(
     ok = abs(got - expected) < 1e-3
     verdict = "OK" if ok else "WRONG"
     log(role, f"all_reduce in {took:.2f}s -> {got} (expected {expected}) {verdict}")
+
+    # Name the communicator. torch_npu's ProcessGroupHCCL caches comms per
+    # DEVICE key rather than per group, so if destroying a group does not evict
+    # that entry, a kept process creating a new group on the same device gets
+    # the retired communicator back and never rendezvouses at all. That is both
+    # observed failures at once: a silent stall from a fresh rank's side, which
+    # waits for a participant that never calls init, and a parameter error when
+    # the survivor is root, since the stale comm's root info is what goes out.
+    # The same name across two differently-named groups is the signature.
+    try:
+        backend = dist.distributed_c10d._world.default_pg._get_backend(
+            torch.device("npu")
+        )
+        # The NAME is the group's name, identical in every process -- every arm
+        # printed group_name_0, fresh processes included -- so it cannot show
+        # reuse. The HANDLE is the comm itself, and it changed across every
+        # destroy measured, so torch_npu rebuilds rather than returning a
+        # cached comm. Print both; read the handle.
+        name = backend.get_hccl_comm_name(rank)
+        try:
+            handle = backend.get_hccl_comm(rank)
+        except Exception as exc2:
+            handle = f"<no handle: {exc2}>"
+        log(role, f"hccl comm name = {name} handle = {handle}")
+    except Exception as exc:  # pragma: no cover - diagnostic only
+        log(role, f"could not read the comm name: {exc}")
     return ok
+
+
+def make_subgroups(role: str, world: int, count: int) -> list:
+    """Create `count` extra communicators on this device, alongside the default.
+
+    This is one thing a real FFNActor does that sequential --prior-cycles does
+    not: it holds SEVERAL communicators on one device at once -- the DP group,
+    the EP group, CAMP2P's `afd` and, on an FFN rank, `afd_moe` -- and then
+    destroys them together. Measured: three concurrent subgroups destroyed
+    together did NOT reproduce the failure either.
+    """
+    import torch
+    import torch.distributed as dist
+
+    groups = []
+    for i in range(count):
+        g = dist.new_group(ranks=list(range(world)), backend="hccl")
+        tensor = torch.ones(8, dtype=torch.float32).npu()
+        dist.all_reduce(tensor, group=g)
+        torch.npu.synchronize()
+        groups.append(g)
+        log(role, f"subgroup {i} live, all_reduce -> {float(tensor[0].item())}")
+    return groups
 
 
 def destroy_group(role: str) -> None:
@@ -176,6 +267,33 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=(
+            "rendezvous host for --init tcp. The FFN actors rendezvous on the "
+            "container's own address rather than loopback; both were measured "
+            "and both pass"
+        ),
+    )
+    parser.add_argument(
+        "--buffer-mb",
+        type=int,
+        default=None,
+        help=(
+            "pass hccl_buffer_size to every group, as the plugin's connectors "
+            "do, selecting HcclCommInitRootInfoConfig over the plain init"
+        ),
+    )
+    parser.add_argument(
+        "--concurrent-groups",
+        type=int,
+        default=0,
+        help=(
+            "create this many extra communicators on the same device alongside "
+            "phase 1's, all live at once, before the teardown"
+        ),
+    )
+    parser.add_argument(
         "--init",
         choices=["tcp", "file"],
         default="tcp",
@@ -220,6 +338,8 @@ def main() -> int:
             timeout=args.timeout,
             init=args.init,
             rundir=rundir,
+            host=args.host,
+            buffer_mb=args.buffer_mb,
         )
         destroy_group(args.role)
         log(args.role, f"prior cycle {cycle} {'OK' if ok else 'FAILED'}")
@@ -235,7 +355,11 @@ def main() -> int:
             timeout=args.timeout,
             init=args.init,
             rundir=rundir,
+            host=args.host,
+            buffer_mb=args.buffer_mb,
         )
+        if args.concurrent_groups and ok:
+            make_subgroups("partner", 2, args.concurrent_groups)
         destroy_group("partner")
         partner_gone.touch()
         log("partner", f"exiting, phase 1 {'OK' if ok else 'FAILED'}")
@@ -252,6 +376,8 @@ def main() -> int:
             timeout=args.timeout,
             init=args.init,
             rundir=rundir,
+            host=args.host,
+            buffer_mb=args.buffer_mb,
         )
         log("joiner", f"phase 2 {'OK' if ok else 'FAILED'}")
         return 0 if ok else 1
@@ -265,10 +391,14 @@ def main() -> int:
         timeout=args.timeout,
         init=args.init,
         rundir=rundir,
+        host=args.host,
+        buffer_mb=args.buffer_mb,
     )
     log("keeper", f"phase 1 {'OK' if ok1 else 'FAILED'}")
     if not ok1:
         return 1
+    if args.concurrent_groups:
+        make_subgroups("keeper", 2, args.concurrent_groups)
     destroy_group("keeper")
     wait_for(partner_gone, timeout=120, role="keeper")
     phase1_done.touch()
@@ -286,6 +416,8 @@ def main() -> int:
             timeout=args.timeout,
             init=args.init,
             rundir=rundir,
+            host=args.host,
+            buffer_mb=args.buffer_mb,
         )
     except Exception as exc:  # noqa: BLE001 - the stall surfaces as whatever HCCL raises
         log("keeper", f"phase 2 RAISED: {type(exc).__name__}: {exc}")
