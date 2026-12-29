@@ -8,8 +8,8 @@
 
 Reads the run files ``replay.py`` writes, or ``probe.py`` sweeps (``.json``). In
 a run file the token-to-token gap of a request is the engine's step time, and
-the requests in flight at that moment say what the step carried. Parameters the data cannot separate are reported and left unset,
-never guessed.
+the requests in flight at that moment say what the step carried. Parameters the
+data cannot separate are reported and left unset, never guessed.
 """
 
 from __future__ import annotations
