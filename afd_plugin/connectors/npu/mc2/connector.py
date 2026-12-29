@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """AFD connector that moves activations with CANN's MoE dispatch/combine ops.
 
 Why this exists
@@ -13,10 +14,10 @@ which makes AFD run on A2 hardware.
 
 How the mapping works
 ---------------------
-CAMP2P's ``a2e`` is not expert-routed: it moves a fixed share of rows from each
-Attention rank to one FFN rank, and the MoE gate runs on the FFN side. MoE
-dispatch routes per token by expert id, so the two line up once the expert id is
-used as a destination-rank label:
+``CAMP2pAFDConnector``'s ``a2e`` is not expert-routed: it moves a fixed share of
+rows from each Attention rank to one FFN rank, and the MoE gate runs on the FFN
+side. MoE dispatch routes per token by expert id, so the two line up once the
+expert id is used as a destination-rank label:
 
 * the AFD group holds ``ffn_size + attention_size`` ranks, FFN first (see
   ``build_camp2p_topology``: an Attention rank's ``world_rank`` is
@@ -32,24 +33,27 @@ used as a destination-rank label:
 Both roles call each collective -- Attention through ``send_attn_output`` and
 ``recv_ffn_output``, FFN through ``recv_attn_output`` and ``send_ffn_output`` --
 and each rank passes its own dispatch results back into its own combine. A rank
-that has nothing to contribute joins with a one-row placeholder masked off
-through ``x_active_mask``, which the operator honours: a masked rank transfers
-nothing and still completes the collective.
+that has nothing to contribute joins with a placeholder row masked off through
+``x_active_mask``, which the operator honours: a masked rank transfers nothing
+and still completes the collective.
 
 Scope
 -----
 Quantization mode 0, gate on the FFN side, no dual-batch overlap. Everything
-else -- topology, HCCL group creation, the control plane and DP metadata --
-is inherited unchanged from :class:`CAMP2pAFDConnector`.
+else -- topology, HCCL group creation, the control plane and DP metadata -- is
+inherited unchanged from :class:`CAMP2pAFDConnector`.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import torch
 
+from afd_plugin.config import AFDConfig
 from afd_plugin.connectors.metadata import (
     AFDA2FTransferPayload,
     AFDTransferContext,
@@ -57,33 +61,48 @@ from afd_plugin.connectors.metadata import (
     AFDTransferState,
 )
 from afd_plugin.connectors.npu.camp2p.connector import (
-    CAMP2PExtraInfo,
     CAMP2pAFDConnector,
+    CAMP2PExtraInfo,
+    _get_group_ep,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from vllm.config import VllmConfig
 
-# One placeholder row is enough for a rank that sends nothing; the operator
-# rejects an empty leading dimension, and the row never leaves the card.
-_IDLE_ROWS = 1
+# One placeholder row is enough for a rank that contributes nothing: the
+# operator rejects an empty leading dimension, and a masked row never leaves
+# the card.
+IDLE_ROWS: Final = 1
+# The exchange is a plain transfer, so every row carries exactly one
+# destination label and unit weight.
+LABELS_PER_ROW: Final = 1
+TRANSFER_WEIGHT: Final = 1.0
+# AFD owns the whole expert space here, so the operator's shared-expert
+# mechanism is unused; it would reserve capacity on every rank instead.
+SHARED_EXPERT_NUM: Final = 0
+SHARED_EXPERT_RANK_NUM: Final = 0
+# Report per-expert token counts rather than a cumulative prefix sum.
+EXPERT_TOKEN_NUMS_TYPE: Final = 1
 
 
 @dataclass(slots=True)
 class MC2TransferState(AFDTransferState):
-    """Per-transfer handles that combine needs from the matching dispatch.
+    """Handles that one combine needs from its matching dispatch.
 
     Attributes:
         batch_size: Rows this rank handed to dispatch, placeholder included.
-        h: Hidden size.
+        h: Hidden size of the exchanged rows.
         active_rows: Rows this rank actually received from its peers.
-        expert_ids: Destination labels passed to dispatch; combine must see the
-            same tensor.
-        expert_scales: Per-row combine weights, all ones for a pure transfer.
+        expert_ids: Destination labels passed to dispatch; combine must be
+            given the same tensor.
+        expert_scales: Per-row combine weights, unit weight for a pure
+            transfer.
         assist_info: ``assist_info_for_combine`` returned by dispatch.
         ep_recv_counts: Dispatch's receive counts, passed to combine as
             ``ep_send_counts``.
-        expand_scales: Dispatch's scale channel, fed back to combine.
+        expand_scales: Dispatch's scale channel, fed back into combine.
+        expand_x: Dispatch's row buffer. The FFN side reads its received rows
+            from it and writes the FFN result back over them.
     """
 
     batch_size: int = 0
@@ -97,13 +116,6 @@ class MC2TransferState(AFDTransferState):
     expand_x: torch.Tensor | None = None
 
 
-@dataclass(slots=True)
-class _StageState:
-    """Dispatch results held between a stage's dispatch and its combine."""
-
-    by_stage: dict[int, MC2TransferState] = field(default_factory=dict)
-
-
 class MC2AFDConnector(CAMP2pAFDConnector):
     """Carry the AFD activation exchange over CANN's MoE dispatch/combine."""
 
@@ -112,102 +124,128 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         cls,
         raw: Mapping[str, Any] | None,
     ) -> CAMP2PExtraInfo:
-        # The MC2 path reads the same knobs; core_num and the gate switch are
-        # simply unused here, and quant_mode is still validated to be 0.
+        # The MC2 path reads the same knobs. ``core_num`` and the gate switch
+        # are unused here; ``quant_mode`` is still validated to be 0.
         return CAMP2PExtraInfo.from_mapping(raw)
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._mc2_stages = _StageState()
-        self._mc2_expert_num = self.attn_size + self.ffn_size
-        self._mc2_global_bs = 0
+    def __init__(
+        self,
+        rank: int,
+        local_rank: int,
+        vllm_config: VllmConfig,
+        afd_config: AFDConfig,
+        role_rank: int,
+    ) -> None:
+        super().__init__(rank, local_rank, vllm_config, afd_config, role_rank)
+        self.afd_world_size = self.attn_size + self.ffn_size
+        self.mc2_global_bs = 0
+        self._stage_states: dict[int, MC2TransferState] = {}
+        self._npu_ops: ModuleType | None = None
 
     # ==============================
     # Lifecycle
     # ==============================
 
     def init_afd_connector(self) -> None:
-        """Create the AFD groups, then make the HCCL communicator real.
+        """Create the AFD groups, then make their HCCL communicators real.
 
-        ``torch_npu`` builds a group's HCCL communicator lazily, and the MC2
+        ``torch_npu`` builds a group's HCCL communicator lazily and the MC2
         operators resolve it by name, so a group that has carried no traffic
         yet fails with ``HcclGetCommHandle failed, ret:1``. One all-reduce per
-        group is enough to bring it into existence.
+        group is enough to bring the communicator into existence.
         """
         if self._initialized:
             return
         super().init_afd_connector()
 
-        import torch_npu  # noqa: F401
+        import torch_npu
 
+        self._npu_ops = torch_npu
+        device = torch.device(f"npu:{self.local_rank}")
         for afd_pg in self.afd_pg_list:
-            warm = torch.ones(1, device=f"npu:{self.local_rank}")
-            torch.distributed.all_reduce(warm, group=afd_pg)
+            torch.distributed.all_reduce(
+                torch.ones(1, device=device),
+                group=afd_pg,
+            )
         torch.npu.synchronize()
 
-        # global_bs is the operator's capacity hint: the largest row count any
-        # single rank may contribute, times the group size. Scheduler budget is
-        # the only bound known before the first forward.
-        max_tokens = int(
-            self.vllm_config.scheduler_config.max_num_batched_tokens or 0,
-        )
-        self._mc2_global_bs = max(1, max_tokens) * self._mc2_expert_num
+        # ``global_bs`` is the operator's capacity hint: the largest row count
+        # a single rank may contribute, times the group size. The scheduler
+        # budget is the only bound known before the first forward.
+        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        self.mc2_global_bs = max(1, int(max_tokens)) * self.afd_world_size
+
+    def close(self) -> None:
+        self._stage_states.clear()
+        self._npu_ops = None
+        super().close()
 
     # ==============================
-    # Shared collective helpers
+    # Collective helpers
     # ==============================
+
+    def _group_name(self, ubatch_idx: int) -> str:
+        return _get_group_ep(
+            ubatch_idx,
+            self.hccl_comm_name,
+            self.hccl_comm_name2,
+            self.hccl_comm_name3,
+        )
 
     def _dispatch(
         self,
-        hidden_states: torch.Tensor,
+        rows_in: torch.Tensor,
         *,
         active: bool,
         dest_expert: int,
         ubatch_idx: int,
     ) -> MC2TransferState:
         """Run one dispatch and keep what the matching combine will need."""
-        import torch_npu
-
-        rows = int(hidden_states.shape[0])
-        device = hidden_states.device
+        if self._npu_ops is None:
+            raise RuntimeError("MC2 connector is not initialized")
+        rows = int(rows_in.shape[0])
+        device = rows_in.device
         expert_ids = torch.full(
-            (rows, 1),
+            (rows, LABELS_PER_ROW),
             dest_expert,
             dtype=torch.int32,
             device=device,
         )
-        expert_scales = torch.ones((rows, 1), dtype=torch.float32, device=device)
-        mask = torch.full((rows,), active, dtype=torch.bool, device=device)
+        expert_scales = torch.full(
+            (rows, LABELS_PER_ROW),
+            TRANSFER_WEIGHT,
+            dtype=torch.float32,
+            device=device,
+        )
+        active_mask = torch.full((rows,), active, dtype=torch.bool, device=device)
 
-        outputs = torch_npu.npu_moe_distribute_dispatch_v2(
-            x=hidden_states,
+        outputs = self._npu_ops.npu_moe_distribute_dispatch_v2(
+            x=rows_in,
             expert_ids=expert_ids,
-            group_ep=self._group_ep_for(ubatch_idx),
-            ep_world_size=self._mc2_expert_num,
+            group_ep=self._group_name(ubatch_idx),
+            ep_world_size=self.afd_world_size,
             ep_rank_id=self.world_rank,
-            moe_expert_num=self._mc2_expert_num,
+            moe_expert_num=self.afd_world_size,
             expert_scales=expert_scales,
-            x_active_mask=mask,
-            shared_expert_num=0,
-            shared_expert_rank_num=0,
-            global_bs=self._mc2_global_bs,
-            expert_token_nums_type=1,
+            x_active_mask=active_mask,
+            shared_expert_num=SHARED_EXPERT_NUM,
+            shared_expert_rank_num=SHARED_EXPERT_RANK_NUM,
+            global_bs=self.mc2_global_bs,
+            expert_token_nums_type=EXPERT_TOKEN_NUMS_TYPE,
         )
         expand_x, _dynamic_scales, assist, expert_token_nums, ep_recv = outputs[:5]
-        expand_scales = outputs[6]
-
         state = MC2TransferState(
             batch_size=rows,
-            h=int(hidden_states.shape[-1]),
+            h=int(rows_in.shape[-1]),
             active_rows=int(expert_token_nums.sum().item()),
             expert_ids=expert_ids,
             expert_scales=expert_scales,
             assist_info=assist,
             ep_recv_counts=ep_recv,
-            expand_scales=expand_scales,
+            expand_scales=outputs[6],
             expand_x=expand_x,
         )
-        self._mc2_stages.by_stage[ubatch_idx] = state
+        self._stage_states[ubatch_idx] = state
         return state
 
     def _combine(
@@ -218,46 +256,38 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         ubatch_idx: int,
     ) -> torch.Tensor:
         """Run the combine that mirrors this rank's dispatch."""
-        import torch_npu
-
+        if self._npu_ops is None:
+            raise RuntimeError("MC2 connector is not initialized")
         if state.assist_info is None or state.ep_recv_counts is None:
             raise RuntimeError(
                 "MC2 connector cannot combine before the matching dispatch ran",
             )
-        result = torch_npu.npu_moe_distribute_combine_v2(
+        result = self._npu_ops.npu_moe_distribute_combine_v2(
             expand_x=payload,
             expert_ids=state.expert_ids,
             assist_info_for_combine=state.assist_info,
             ep_send_counts=state.ep_recv_counts,
             expert_scales=state.expert_scales,
-            group_ep=self._group_ep_for(ubatch_idx),
-            ep_world_size=self._mc2_expert_num,
+            group_ep=self._group_name(ubatch_idx),
+            ep_world_size=self.afd_world_size,
             ep_rank_id=self.world_rank,
-            moe_expert_num=self._mc2_expert_num,
+            moe_expert_num=self.afd_world_size,
             expand_scales=state.expand_scales,
-            shared_expert_num=0,
-            shared_expert_rank_num=0,
-            global_bs=self._mc2_global_bs,
+            shared_expert_num=SHARED_EXPERT_NUM,
+            shared_expert_rank_num=SHARED_EXPERT_RANK_NUM,
+            global_bs=self.mc2_global_bs,
         )
-        return result[0] if isinstance(result, (tuple, list)) else result
+        if isinstance(result, (tuple, list)):
+            return result[0]
+        return result
 
-    def _group_ep_for(self, ubatch_idx: int) -> str:
-        names = self.hccl_comm_name_list
-        if ubatch_idx < 0:
-            raise RuntimeError(f"ubatch index must be non-negative: {ubatch_idx}")
-        return names[ubatch_idx] if ubatch_idx < len(names) else names[0]
-
-    @property
-    def _dest_ffn_expert(self) -> int:
-        """Expert id standing for this Attention rank's destination FFN rank."""
-        return self.role_rank % self.ffn_size
-
-    def _idle_rows(self, hidden_size: int, device: torch.device) -> torch.Tensor:
-        return torch.zeros(
-            (_IDLE_ROWS, hidden_size),
-            dtype=self.vllm_config.model_config.dtype,
-            device=device,
-        )
+    def _stage_state(self, ubatch_idx: int) -> MC2TransferState:
+        state = self._stage_states.get(ubatch_idx)
+        if state is None or state.expand_x is None:
+            raise RuntimeError(
+                f"MC2 connector has no dispatch result for stage {ubatch_idx}",
+            )
+        return state
 
     # ==============================
     # Attention-side data path
@@ -272,13 +302,14 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         if not self._initialized:
             raise RuntimeError("MC2 connector is not initialized")
         ubatch_idx = int(kwargs.get("ubatch_idx", context.metadata.stage_idx))
-        state = self._dispatch(
+        context.states = self._dispatch(
             hidden_states,
             active=True,
-            dest_expert=self._dest_ffn_expert,
+            # The destination FFN rank's world rank is its role rank, which is
+            # also the id of the only expert it owns.
+            dest_expert=self.role_rank % self.ffn_size,
             ubatch_idx=ubatch_idx,
         )
-        context.states = state
 
     def recv_ffn_output(
         self,
@@ -288,16 +319,15 @@ class MC2AFDConnector(CAMP2pAFDConnector):
     ) -> torch.Tensor:
         if not self._initialized:
             raise RuntimeError("MC2 connector is not initialized")
-        state = self._mc2_stages.by_stage.get(ubatch_idx)
-        if state is None or state.expand_x is None:
-            raise RuntimeError(
-                "MC2 connector received no Attention-side dispatch for stage "
-                f"{ubatch_idx}",
-            )
+        state = self._stage_state(ubatch_idx)
         # An Attention rank holds no selected experts, so its own dispatch
-        # produced no rows; it enters combine with that empty payload and comes
-        # out holding its own tokens again, carrying the FFN result.
-        result = self._combine(state.expand_x, state, ubatch_idx=ubatch_idx)
+        # produced no rows. It enters combine with that empty payload and comes
+        # out holding its own tokens again, now carrying the FFN result.
+        result = self._combine(
+            cast(torch.Tensor, state.expand_x),
+            state,
+            ubatch_idx=ubatch_idx,
+        )
         rows = min(int(ref_tensor.shape[0]), int(result.shape[0]))
         ref_tensor[:rows].copy_(result[:rows])
         return ref_tensor
@@ -314,12 +344,15 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         if not self._initialized:
             raise RuntimeError("MC2 connector is not initialized")
         layer_idx = int(kwargs.get("layer_idx", 0))
-        device = torch.device(f"npu:{self.local_rank}")
-        hidden_size = int(self.vllm_config.model_config.get_hidden_size())
-        # The FFN rank contributes nothing of its own, so it joins with one
-        # masked placeholder row.
+        hidden_size = self.vllm_config.model_config.get_hidden_size()
+        # An FFN rank contributes nothing of its own, so it joins the dispatch
+        # with a placeholder row that ``x_active_mask`` keeps off the wire.
         state = self._dispatch(
-            self._idle_rows(hidden_size, device),
+            torch.zeros(
+                (IDLE_ROWS, hidden_size),
+                dtype=self.vllm_config.model_config.dtype,
+                device=torch.device(f"npu:{self.local_rank}"),
+            ),
             active=False,
             dest_expert=0,
             ubatch_idx=ubatch_idx,
@@ -327,15 +360,14 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         metadata = AFDTransferMetadata.create_ffn_metadata(
             layer_idx=layer_idx,
             stage_idx=ubatch_idx,
-            # seq_lens must stay positive even on a step where this FFN rank was
-            # routed nothing; the payload below is sliced by active_rows anyway.
+            # ``seq_lens`` must stay positive even on a step where this FFN
+            # rank was routed nothing; the payload is sliced by active rows.
             seq_lens=[max(1, state.active_rows)],
         )
-        context = AFDTransferContext(metadata=metadata, states=state)
         received = cast(torch.Tensor, state.expand_x)
         return AFDA2FTransferPayload(
             hidden_states=received[: state.active_rows],
-            context=context,
+            context=AFDTransferContext(metadata=metadata, states=state),
         )
 
     def send_ffn_output(
@@ -347,11 +379,11 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         if not self._initialized:
             raise RuntimeError("MC2 connector is not initialized")
         state = cast(MC2TransferState, context.states)
-        ubatch_idx = int(kwargs.get("ubatch_idx", context.metadata.stage_idx))
         if state.expand_x is None:
             raise RuntimeError("MC2 FFN side is missing its dispatch result")
+        ubatch_idx = int(kwargs.get("ubatch_idx", context.metadata.stage_idx))
         # Combine reads the full dispatch-shaped buffer, so the FFN result is
-        # written back over the rows that were actually received.
+        # written back over the rows that were received.
         payload = state.expand_x
         rows = min(int(ffn_output.shape[0]), int(payload.shape[0]))
         payload[:rows].copy_(ffn_output[:rows])
