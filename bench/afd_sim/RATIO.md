@@ -58,9 +58,9 @@ it, and once it is pinned there `ffn_row_s` refits to zero with a tight bound: 1
 one standard error, so at most about 1.5 ms over the 1,024 rows an 8:1 topology delivers.
 
 With that pin the step at 8:1 is 242.5 ms, made of a 195.8 ms fixed term, 28.0 ms of per-attention-card
-cost, 5.6 ms of rows per attention card (44 µs/row), 12.8 ms of distinct experts touched and 0.4 ms of KV,
-which saturates at 128 experts and so shifts the level rather than the peak. **The peak is
-therefore set by one quantity: the per-attention-card cost.**
+cost, 5.6 ms of rows per attention card (44 µs/row), 0.4 ms of KV, and 12.8 ms of distinct
+experts touched. That last term saturates at 128 experts, so it shifts the level rather than
+the peak. **The peak is therefore set by one quantity: the per-attention-card cost.**
 
 ## What is extrapolation, and what would move the answer
 
