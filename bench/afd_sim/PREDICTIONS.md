@@ -187,3 +187,26 @@ Caveat carried from the run: these timers synchronize the device twice per colle
 TPOT they report (0.386 s at 2:2, 0.315 s at 2:1) is inflated and must not be mixed with
 untimed figures. The 71 ms difference between them is 48 layers times the 1.48 ms the timers
 attribute, so they are at least internally consistent.
+
+## Pre-registered: the 5:1 cell and the 6:1 repeat
+
+Registered before either run. The box thread is re-running 6:1 closed-loop and adding the
+missing 5:1 cell at 640 in flight, same conditions as the first pass. The first pass gave
+steps of 0.2091 / 0.2140 / 0.2306 s at 2:1 / 4:1 / 6:1, i.e. marginals of 2.45 ms per card
+from A = 2 to 4 and 8.3 ms from 4 to 6 — possible convexity resting on one run per point,
+against a same-topology boot spread of about 5% on this box.
+
+**The 5:1 step will be 220 to 224 ms**, which is 477 to 483 tokens/s per card: the linear
+reading gives 223.3 ms and 477.7, the quadratic 220.8 ms and 483.0. Either way that is
+**within 1% of 4:1's measured 478.5**, so 5:1 cannot discriminate between the two readings —
+what it tests is whether the plateau really spans 4:1 to 6:1, which both readings assert and
+neither has checked at its middle. A 5:1 figure below 470 or above 490 falsifies both.
+
+**The 6:1 repeat is the discriminating run.** Near 0.2306 s and the curvature stands, and the
+optimum is about 5:1 — inside what this hardware can form. Near 0.219 s and the first 6:1 was
+a boot offset, the slope is flat, and 6:1 reads 501 tokens/s per card, which would make the
+curve still rising at the hardware's edge and move the optimum out past it again. Anything
+between leaves it open and needs a third boot.
+
+Note which way each outcome cuts: the flat result is the one that would *weaken* the claim
+that the optimum is reachable here, so this is not a test the stated conclusion can only win.
