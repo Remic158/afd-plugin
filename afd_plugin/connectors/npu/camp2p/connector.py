@@ -493,7 +493,20 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         hf_config = vllm_config.model_config.hf_config
         self.hidden_size = hf_config.hidden_size
         self.num_experts_per_tok = hf_config.num_experts_per_tok
-        self.num_routed_experts = hf_config.n_routed_experts
+        # DeepSeek calls this n_routed_experts and Qwen3 calls it num_experts;
+        # the plugin's own Qwen3 model reads the latter. Reading only the
+        # DeepSeek name made every non-DeepSeek model fail in the connector's
+        # constructor with AttributeError, before any AFD code ran.
+        num_routed_experts = getattr(hf_config, "n_routed_experts", None)
+        if num_routed_experts is None:
+            num_routed_experts = getattr(hf_config, "num_experts", None)
+        if num_routed_experts is None:
+            raise RuntimeError(
+                "CAMP2P needs the routed-expert count, and "
+                f"{type(hf_config).__name__} has neither n_routed_experts nor "
+                "num_experts",
+            )
+        self.num_routed_experts = int(num_routed_experts)
         self.control_plane = CAMP2pAFDControlPlane(self)
 
     @property
