@@ -98,6 +98,22 @@ class FFNActorManager:
         # a kept rank never meets the fresh rank's (hcclCommInitRootInfoConfig
         # stalls until the 180 s timeout), so every NPU resize replaces the
         # whole actor set with fresh processes (weight reload ~15 s per rank).
+        #
+        # VLLM_AFD_KEEP_FFN_ACTORS=1 suspends that rule so the claim can be
+        # measured rather than assumed. A standalone test on 910B2 (one process
+        # per card, file:// rendezvous, world 2 -> 3) shows a surviving process
+        # destroying its process group and joining a new, differently sized one
+        # in 0.22 s, with a correct collective 9.4 s later -- no stall. What
+        # that does not cover is an actor holding vLLM's whole group stack and
+        # 57 GiB of weights, which is what this switch exists to find out.
+        #
+        # Keeping the switch on does NOT by itself keep weights resident: the
+        # FFN resize path releases every role before spawn(), so a kept process
+        # has already dropped its model and reloads it in initialize_roles().
+        # Sparing the survivors that teardown is a separate change; this one
+        # answers only whether a kept process can re-enter at all.
+        if os.environ.get("VLLM_AFD_KEEP_FFN_ACTORS") == "1":
+            return False
         return bool(current_platform.device_type == "npu" and len(self.actors) != size)
 
     async def reserve(self, size: int, timeout: float | None = None) -> None:
