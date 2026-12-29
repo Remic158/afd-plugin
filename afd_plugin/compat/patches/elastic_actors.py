@@ -131,17 +131,7 @@ def __init__(
         # setting device env vars in Ray actor's initialization method
         # will not affect device selection. See:
         # https://github.com/ray-project/ray/blob/master/python/ray/_private/accelerators/intel_gpu.py#L56 # noqa: E501
-        #
-        # Ascend needs the same override for a different reason. The actor is
-        # placed on its group's CPU-only bundle, so Ray sets
-        # ASCEND_RT_VISIBLE_DEVICES to the empty string -- and the Ascend
-        # worker probes the SoC while it is being constructed
-        # (check_ascend_device_type -> get_soc_version -> aclInit), which then
-        # fails with "Invalid device ID" before any of the AFD code runs.
-        # Observed on 6x 910B2 with vllm-ascend bd42eea0; the launcher must
-        # pin ASCEND_RT_VISIBLE_DEVICES for the slice below to have anything
-        # to assign.
-        if current_platform.is_xpu() or current_platform.device_type == "npu":
+        if current_platform.is_xpu():
             device_evar = current_platform.device_control_env_var
             physical_gpu_ids = upstream.get_physical_gpu_ids_for_local_dp_rank(
                 device_evar, local_index, world_size
