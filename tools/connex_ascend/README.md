@@ -214,6 +214,24 @@ carries the surviving rank's 27 GiB between two live FFN processes in
 **2.02 s**. That is not a marginal improvement on the dominant term; it
 removes it.
 
+Stated precisely, because the mechanism is resharding and not "keeping the
+weights": a 2->1 shrink takes the survivor from 64 local experts to 128, so
+its MoE tensors are reallocated and the new half filled either way. What
+keeping the process alive buys is the *source* of that half -- the leaving
+peer's memory rather than the checkpoint. So of the 56.87 GiB the baseline
+reads, 27 GiB is the half that changes owner and is what the mover carries,
+and the other 27 GiB is the survivor's own, never written and never read
+again. A grow reshards the same volume in the other direction, which is why
+both directions land near two seconds and neither is free.
+
+**Scope, so the two halves of the paper are not conflated.** This is an
+argument about 27 GiB that currently comes off disk once per resize. It is
+not an argument about the steady-state exchange: at 2A2F that payload is
+about 12 MiB per step in 128 KiB messages, which is latency-bound, so its
+floor is 96 collectives times a fixed per-collective cost and more bandwidth
+buys nothing there. Expert movement is a bandwidth problem; the per-token
+exchange is not.
+
 **Retracted from an earlier draft of this file:** that ConneX "cannot touch
 the communicator half" and that "porting it is the demonstration, not the
 fix". Both rested on the upstream comment at `afd_plugin/elastic/ffn.py:92`,
