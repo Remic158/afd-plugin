@@ -190,12 +190,26 @@ def _topology_at(run: analyze.Run, t: float) -> tuple[int, int]:
     return sizes["attention"], sizes["ffn"]
 
 
-def fit(points: list[Point]) -> CostModel:
-    """Weighted least squares with coefficients held non-negative."""
+def fit(points: list[Point], pinned: dict[str, float] | None = None) -> CostModel:
+    """Weighted least squares with coefficients held non-negative.
+
+    A pinned parameter is fixed at a value measured elsewhere — typically inside
+    one boot, where this sweep's between-boot offset cannot reach it. Its
+    contribution is subtracted from the observed step times and it is taken out
+    of the free set, so the remaining parameters absorb only what is left.
+    """
+    pinned = pinned or {}
     model = CostModel()
-    names, confounded = separable_parameters([p.load for p in points])
+    names, confounded = separable_parameters(
+        [p.load for p in points], exclude=set(pinned)
+    )
     design = np.array([[serial_features(p.load)[n] for n in names] for p in points])
-    target = np.array([p.step_s for p in points])
+    target = np.array(
+        [
+            p.step_s - sum(v * serial_features(p.load)[k] for k, v in pinned.items())
+            for p in points
+        ]
+    )
     weight = np.sqrt([p.steps for p in points])
     scale = np.abs(design).max(axis=0)
     a = design / scale * weight[:, None]
@@ -216,6 +230,8 @@ def fit(points: list[Point]) -> CostModel:
             note = (note + "; " if note else "") + "not distinguishable from zero"
         stderr = float(error) if math.isfinite(error) else None
         model.parameters[name] = Parameter(name, float(value), stderr, status, note)
+    for name, value in pinned.items():
+        model.assume(name, value, "pinned to a value measured within one boot")
     for name, into in confounded.items():
         model.parameters[name].note = (
             f"data cannot separate it from {', '.join(into)}"
@@ -232,22 +248,22 @@ def fit(points: list[Point]) -> CostModel:
 
 
 def separable_parameters(
-    loads: list[StepLoad],
+    loads: list[StepLoad], exclude: set[str] | None = None
 ) -> tuple[list[str], dict[str, dict[str, float]]]:
     """Split parameters into those these loads can fit, and the confounded rest.
 
     A parameter is kept if its column adds rank to the ones already kept.
     Each rejected one maps to the mix of kept parameters reproducing its column.
     """
+    free = [n for n in SERIAL_PARAMETERS if n not in (exclude or set())]
     kept: list[str] = []
     rejected: dict[str, dict[str, float]] = {}
     columns = {
-        n: np.array([serial_features(load)[n] for load in loads])
-        for n in SERIAL_PARAMETERS
+        n: np.array([serial_features(load)[n] for load in loads]) for n in free
     }
     scale = {n: float(np.abs(c).max()) or 1.0 for n, c in columns.items()}
     columns = {n: c / scale[n] for n, c in columns.items()}
-    for name in SERIAL_PARAMETERS:
+    for name in free:
         column = columns[name]
         if not kept:
             kept.append(name)
@@ -320,6 +336,14 @@ def main() -> int:
     )
     parser.add_argument("--out", help="write the fitted model as JSON")
     parser.add_argument("--points", help="write the extracted points as JSONL")
+    parser.add_argument(
+        "--pin",
+        action="append",
+        default=[],
+        metavar="NAME=SECONDS",
+        help="fix a parameter at a value measured elsewhere, e.g. "
+        "attn_card_s=0.0035, and fit the rest around it",
+    )
     args = parser.parse_args()
     points = [p for path in args.runs for p in load_points(path)]
     if args.points:
@@ -329,7 +353,8 @@ def main() -> int:
     held = [p for p in points if p.ratio in args.holdout]
     if not seen:
         sys.exit("no usable decode steps in these runs")
-    model = fit(seen)
+    pinned = {k: float(v) for k, v in (part.split("=") for part in args.pin)}
+    model = fit(seen, pinned)
     print(f"{len(seen)} points fitted, {len(held)} held out")
     print(report(model))
     for title, group in (("fitted", seen), ("held out", held)):
