@@ -74,7 +74,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Per-phase timing, off unless AFD_MC2_TIMING is set. It is off by default
+# Per-phase timing, off unless VLLM_AFD_MC2_TIMING is set. It is off by default
 # because reading the clock around a collective means synchronizing the device
 # first, which serializes what the runtime would otherwise overlap: the numbers
 # are a diagnostic, not a measurement to quote as the deployment's cost.
@@ -83,8 +83,13 @@ logger = init_logger(__name__)
 # blocks until the FFN side answers, so combine covers the FFN's own work. On
 # an FFN rank the two are reversed. Running both roles gives the split of a
 # step between the roles, which a flat total cannot show.
-_TIMING_ENABLED: Final = bool(os.environ.get("AFD_MC2_TIMING"))
-_TIMING_EVERY: Final = int(os.environ.get("AFD_MC2_TIMING_EVERY", "480"))
+# The names begin with VLLM_ deliberately. Ray copies only a fixed set of env
+# var prefixes into the FFN actors -- FLASH_ATTENTION_, HF_, HUGGING_FACE_,
+# LMCACHE_, NCCL_, UCX_, VLLM_ -- so a plain AFD_MC2_TIMING would reach the
+# attention server and silently never reach the FFN side, which is the half the
+# split is about.
+_TIMING_ENABLED: Final = bool(os.environ.get("VLLM_AFD_MC2_TIMING"))
+_TIMING_EVERY: Final = int(os.environ.get("VLLM_AFD_MC2_TIMING_EVERY", "480"))
 _timings: dict[str, list[float]] = {}
 _timing_calls = 0
 
