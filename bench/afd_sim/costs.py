@@ -58,7 +58,8 @@ DESCRIPTIONS = {
     "attn_context_s": "per KV token read on the busiest Attention rank",
     "ffn_row_s": "per row on one FFN rank, wire time included in serial mode",
     "ffn_shard_s": "expert weights touched per step, divided by the FFN size",
-    "peer_s": "per participating card (A+F) in the exchange",
+    "attn_card_s": "per Attention card in the deployment",
+    "ffn_card_s": "per FFN card in the deployment",
     "attn_fixed_s": "Attention share of the fixed cost; overlap mode only",
     "ffn_fixed_s": "FFN share of the fixed cost; overlap mode only",
     "comm_fixed_s": "exchange share of the fixed cost; overlap mode only",
@@ -72,8 +73,9 @@ SERIAL_PARAMETERS = (
     "ffn_row_s",
     "attn_context_s",
     "attn_row_s",
+    "ffn_card_s",
+    "attn_card_s",
     "ffn_shard_s",
-    "peer_s",
 )
 OVERLAP_PARAMETERS = (
     "attn_fixed_s",
@@ -84,7 +86,8 @@ OVERLAP_PARAMETERS = (
     "ffn_shard_s",
     "comm_fixed_s",
     "comm_row_s",
-    "peer_s",
+    "ffn_card_s",
+    "attn_card_s",
 )
 REQUIRED = {
     Pipeline.SERIAL: SERIAL_PARAMETERS,
@@ -100,7 +103,8 @@ def serial_features(load: StepLoad) -> dict[str, float]:
         "attn_context_s": load.context_max,
         "attn_row_s": load.rows_max,
         "ffn_shard_s": 1.0 / load.ffn,
-        "peer_s": float(load.attention + load.ffn),
+        "attn_card_s": float(load.attention),
+        "ffn_card_s": float(load.ffn),
     }
 
 
@@ -175,7 +179,8 @@ class CostModel:
         exchange = (
             p["comm_fixed_s"]
             + p["comm_row_s"] * load.rows_per_ffn
-            + p["peer_s"] * (load.attention + load.ffn)
+            + p["attn_card_s"] * load.attention
+            + p["ffn_card_s"] * load.ffn
         )
         return max(attention, ffn, exchange)
 

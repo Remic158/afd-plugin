@@ -29,7 +29,8 @@ INVENTED = {
     "attn_context_s": 1e-6,
     "attn_row_s": 5e-4,
     "ffn_shard_s": 0.02,
-    "peer_s": 1e-3,
+    "attn_card_s": 1e-3,
+    "ffn_card_s": 3e-3,
 }
 
 
@@ -68,11 +69,13 @@ def test_one_operating_point_pins_down_only_a_lump(tmp_path):
 
 def test_single_topology_cannot_separate_pool_sizes(tmp_path):
     model = fit(burst_points(tmp_path, [(2, 2)]))
-    assert {"attn_row_s", "ffn_shard_s", "peer_s"} <= set(model.unset())
+    assert {"attn_row_s", "ffn_shard_s", "ffn_card_s", "attn_card_s"} <= set(
+        model.unset()
+    )
 
 
 def test_calibration_recovers_costs_and_predicts_unseen_ratio(tmp_path):
-    points = burst_points(tmp_path, [(2, 2), (4, 2), (2, 1), (7, 1)])
+    points = burst_points(tmp_path, [(2, 2), (4, 2), (2, 1), (4, 4), (7, 1)])
     model = fit([p for p in points if p.ratio != "7:1"])
     for name, value in INVENTED.items():
         assert model.parameters[name].value == pytest.approx(value, rel=1e-3)
@@ -116,7 +119,8 @@ def test_overlap_mode_reproduces_the_published_ratio():
         "ffn_shard_s": 0,
         "comm_fixed_s": 20,
         "comm_row_s": 0.022,
-        "peer_s": 0,
+        "attn_card_s": 0,
+        "ffn_card_s": 0,
     }  # in the paper's cycles, not seconds
     for name, value in published.items():
         costs.assume(name, value, "2601.21351v4 Table 3")

@@ -14,7 +14,8 @@ Synchronous AFD runs every Attention rank in lockstep, so one iteration costs
          + attn_context_s * KV tokens on the busiest Attention rank
          + attn_row_s     * rows on the busiest Attention rank
          + ffn_shard_s    / F
-         + peer_s         * (A + F)
+         + ffn_card_s     * F
+         + attn_card_s    * A
 
 `serve.py` drives that step cost with open-loop arrivals, FCFS admission, chunked
 prefill and the engine's own limits, and writes the harness's run format, so
@@ -29,7 +30,7 @@ arXiv 2601.21351; it covers saturated throughput only.
 ```bash
 # 1. Would this sweep separate the parameters, and how small a slope can it see?
 python3 -m afd_sim.plan --topology 2:2 --topology 4:2 --topology 2:1 \
-    --topology 4:1 --batch 1 --batch 16 --batch 128 \
+    --topology 4:1 --topology 4:4 --batch 1 --batch 16 --batch 128 \
     --context 128 --context 1024 --noise 0.003
 # 2. On the box, once per topology:
 afd_sim/sweep.sh 2 2 runs/sweep
@@ -52,5 +53,7 @@ python3 -m afd_sim.ratio --costs costs.json --topology 7:1 --topology 9:1 ...
 - Rows and context are assumed evenly spread over Attention ranks when fitting.
 - Prefill steps use the coefficients fitted on decode steps; check the simulated
   TTFT against a measured run before quoting one.
+- The same topology has measured up to 5% apart between runs, so a card-count
+  effect needs a within-run comparison, and fitted errors understate that drift.
 - `--ttft-overhead` (first-token time beyond the prefill steps) is an input.
 - Expert load imbalance, preemption and resizes are not modelled.
