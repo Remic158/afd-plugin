@@ -1,0 +1,56 @@
+# AFD ratio simulator
+
+Predicts goodput and SLO attainment at Attention:FFN ratios the 8-card testbed
+cannot reach. **It contains no measured numbers and no defaults.** Every cost is a
+named parameter that is unset until calibration fits it; a run that needs an unset
+one refuses to start.
+
+## Model
+
+Synchronous AFD runs every Attention rank in lockstep, so one iteration costs
+
+    step = step_fixed_s
+         + ffn_row_s      * rows_total / F
+         + attn_context_s * KV tokens on the busiest Attention rank
+         + attn_row_s     * rows on the busiest Attention rank
+         + ffn_shard_s    / F
+         + peer_s         * (A + F)
+
+`serve.py` drives that step cost with open-loop arrivals, FCFS admission, chunked
+prefill and the engine's own limits, and writes the harness's run format, so
+`analyze.py` scores simulated and measured runs with the same code.
+
+Stage times add because the measured deployment does not overlap microbatches.
+`Pipeline.OVERLAP` takes the slowest stage instead, which is the model of
+arXiv 2601.21351; it covers saturated throughput only.
+
+## Use, from `bench/`
+
+```bash
+# 1. Would this sweep separate the parameters, and how small a slope can it see?
+python3 -m afd_sim.plan --topology 2:2 --topology 4:2 --topology 2:1 \
+    --topology 4:1 --batch 1 --batch 16 --batch 128 \
+    --context 128 --context 1024 --noise 0.003
+# 2. On the box, once per topology:
+afd_sim/sweep.sh 2 2 runs/sweep
+# 3. Fit, keeping 7:1 out so it tests the extrapolation:
+python3 -m afd_sim.calibrate runs/sweep/*.jsonl --holdout 7:1 --out costs.json
+#    probe.py sweeps (.json, --topology attention=2,ffn=2) load too, more coarsely.
+# 4. Predict:
+python3 -m afd_sim.ratio --costs costs.json --topology 7:1 --topology 9:1 ...
+```
+
+## Reading the output
+
+- `lumped`: measured, but the data cannot tell it from the parameters named.
+- `not distinguishable from zero`: widen the sweep before relying on it.
+- `extrapolated`: load quantities outside the calibrated range. Any ratio past
+  7:1 is always listed; the 7:1 holdout error is the evidence for trusting it.
+
+## Known limits
+
+- Rows and context are assumed evenly spread over Attention ranks when fitting.
+- Prefill steps use the coefficients fitted on decode steps; check the simulated
+  TTFT against a measured run before quoting one.
+- `--ttft-overhead` (first-token time beyond the prefill steps) is an input.
+- Expert load imbalance, preemption and resizes are not modelled.

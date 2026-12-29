@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
+"""The step-cost model: what one lockstep AFD iteration costs, and what is known.
+
+Every coefficient is a named parameter that starts out *unset*. Nothing here
+carries a default number: a simulation that needs an unset coefficient raises.
+A coefficient becomes usable either by calibration (``measured``) or by an
+explicit ``assume`` call, and every result lists the assumed ones.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+
+class Status(StrEnum):
+    UNSET = "unset"
+    MEASURED = "measured"
+    # Measured, but the data cannot separate it from the parameters it names.
+    LUMPED = "lumped"
+    ASSUMED = "assumed"
+
+
+class Pipeline(StrEnum):
+    """How the stages of one step combine.
+
+    SERIAL is synchronous AFD without microbatch overlap: stage times add.
+    OVERLAP is the two-batches-in-flight model of arXiv 2601.21351: the slowest
+    stage sets the cycle. Only saturated throughput is modelled for it; the
+    serving loop in ``serve.py`` is serial.
+    """
+
+    SERIAL = "serial"
+    OVERLAP = "overlap"
+
+
+@dataclass(frozen=True)
+class StepLoad:
+    """What one iteration carries. Maxima are over ranks, since ranks lockstep."""
+
+    attention: int
+    ffn: int
+    rows_max: float  # rows (tokens computed) on the busiest Attention rank
+    rows_total: float  # rows summed over Attention ranks
+    context_max: float  # KV tokens read on the busiest Attention rank
+
+    @property
+    def rows_per_ffn(self) -> float:
+        return self.rows_total / self.ffn
+
+
+DESCRIPTIONS = {
+    "step_fixed_s": "cost of a step that carries nothing; serial mode only",
+    "attn_row_s": "per row on the busiest Attention rank",
+    "attn_context_s": "per KV token read on the busiest Attention rank",
+    "ffn_row_s": "per row on one FFN rank, wire time included in serial mode",
+    "ffn_shard_s": "expert weights touched per step, divided by the FFN size",
+    "peer_s": "per participating card (A+F) in the exchange",
+    "attn_fixed_s": "Attention share of the fixed cost; overlap mode only",
+    "ffn_fixed_s": "FFN share of the fixed cost; overlap mode only",
+    "comm_fixed_s": "exchange share of the fixed cost; overlap mode only",
+    "comm_row_s": "wire time per row on one FFN rank; overlap mode only",
+}
+
+# Order is the calibration priority: when the data cannot separate two of these,
+# the earlier one absorbs the later one.
+SERIAL_PARAMETERS = (
+    "step_fixed_s",
+    "ffn_row_s",
+    "attn_context_s",
+    "attn_row_s",
+    "ffn_shard_s",
+    "peer_s",
+)
+OVERLAP_PARAMETERS = (
+    "attn_fixed_s",
+    "attn_row_s",
+    "attn_context_s",
+    "ffn_fixed_s",
+    "ffn_row_s",
+    "ffn_shard_s",
+    "comm_fixed_s",
+    "comm_row_s",
+    "peer_s",
+)
+REQUIRED = {
+    Pipeline.SERIAL: SERIAL_PARAMETERS,
+    Pipeline.OVERLAP: OVERLAP_PARAMETERS,
+}
+
+
+def serial_features(load: StepLoad) -> dict[str, float]:
+    """The serial step time is linear in the parameters; these are the factors."""
+    return {
+        "step_fixed_s": 1.0,
+        "ffn_row_s": load.rows_per_ffn,
+        "attn_context_s": load.context_max,
+        "attn_row_s": load.rows_max,
+        "ffn_shard_s": 1.0 / load.ffn,
+        "peer_s": float(load.attention + load.ffn),
+    }
+
+
+@dataclass
+class Parameter:
+    name: str
+    value: float | None = None
+    stderr: float | None = None
+    status: Status = Status.UNSET
+    note: str = ""
+
+
+class UnsetParameterError(ValueError):
+    pass
+
+
+@dataclass
+class CostModel:
+    pipeline: Pipeline = Pipeline.SERIAL
+    parameters: dict[str, Parameter] = field(
+        default_factory=lambda: {name: Parameter(name) for name in DESCRIPTIONS}
+    )
+    # Range each load quantity spanned in the calibration data.
+    calibrated_range: dict[str, tuple[float, float]] = field(default_factory=dict)
+
+    def assume(self, name: str, value: float, note: str) -> None:
+        self.parameters[name] = Parameter(name, value, None, Status.ASSUMED, note)
+
+    def unset(self) -> list[str]:
+        return [
+            name
+            for name in REQUIRED[self.pipeline]
+            if self.parameters[name].value is None
+        ]
+
+    def assumed(self) -> list[str]:
+        return [
+            name
+            for name in REQUIRED[self.pipeline]
+            if self.parameters[name].status is Status.ASSUMED
+        ]
+
+    def values(self) -> dict[str, float]:
+        missing = self.unset()
+        if missing:
+            raise UnsetParameterError(
+                f"{self.pipeline} mode needs parameters nobody has measured: "
+                f"{', '.join(missing)}. Calibrate them, or assume() them explicitly."
+            )
+        return {
+            name: value
+            for name in REQUIRED[self.pipeline]
+            if (value := self.parameters[name].value) is not None
+        }
+
+    def step_seconds(self, load: StepLoad) -> float:
+        """Time of one iteration: the token interval in serial mode, one pipeline
+        cycle in overlap mode."""
+        p = self.values()
+        if self.pipeline is Pipeline.SERIAL:
+            return sum(p[k] * x for k, x in serial_features(load).items())
+        attention = (
+            p["attn_fixed_s"]
+            + p["attn_row_s"] * load.rows_max
+            + p["attn_context_s"] * load.context_max
+        )
+        ffn = (
+            p["ffn_fixed_s"]
+            + p["ffn_row_s"] * load.rows_per_ffn
+            + p["ffn_shard_s"] / load.ffn
+        )
+        exchange = (
+            p["comm_fixed_s"]
+            + p["comm_row_s"] * load.rows_per_ffn
+            + p["peer_s"] * (load.attention + load.ffn)
+        )
+        return max(attention, ffn, exchange)
+
+    def extrapolates(self, load: StepLoad) -> list[str]:
+        """Load quantities outside what calibration saw, as readable strings."""
+        seen = load_quantities(load)
+        return [
+            f"{name}={seen[name]:g} outside [{low:g}, {high:g}]"
+            for name, (low, high) in self.calibrated_range.items()
+            if not low <= seen[name] <= high
+        ]
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "pipeline": self.pipeline,
+                "parameters": [vars(p) for p in self.parameters.values()],
+                "calibrated_range": self.calibrated_range,
+            },
+            indent=2,
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> CostModel:
+        raw = json.loads(text)
+        model = cls(Pipeline(raw["pipeline"]))
+        for item in raw["parameters"]:
+            item["status"] = Status(item["status"])
+            model.parameters[item["name"]] = Parameter(**item)
+        model.calibrated_range = {
+            name: (low, high) for name, (low, high) in raw["calibrated_range"].items()
+        }
+        return model
+
+
+def load_quantities(load: StepLoad) -> dict[str, float]:
+    return {
+        "attention": load.attention,
+        "ffn": load.ffn,
+        "ratio": load.attention / load.ffn,
+        "rows_per_attention": load.rows_max,
+        "rows_per_ffn": load.rows_per_ffn,
+        "context_per_attention": load.context_max,
+    }
