@@ -1,0 +1,85 @@
+# Reproduction image for AFD on Ascend A2 (910B1-B4), arm64 only.
+#
+# FROM Huawei's own published image so CANN comes from its distributor rather
+# than from us: the toolkit is large, its licence is not ours to redistribute,
+# and the AscendC operators have to be compiled against the exact version they
+# will run on.
+#
+# Model weights are deliberately NOT baked in. Mount them at /models.
+#
+# Build (arm64 host or runner):
+#   docker build -f docker/Dockerfile.ascend -t afd-plugin:a2 .
+ARG ASCEND_BASE_IMAGE=quay.io/ascend/vllm-ascend
+# Must ship CANN 9.3.0 with the toolkit (msopgen), not the runtime alone.
+ARG ASCEND_BASE_TAG=v0.35.0rc1
+
+FROM ${ASCEND_BASE_IMAGE}:${ASCEND_BASE_TAG} AS build
+
+# Pins, all verified together on an 8x 910B2 node on 2026-12-29.
+# vllm-ascend asserts torch 2.10.0 in its CMake, which overrides vLLM's own
+# aarch64 pin of 2.13; torchvision must match or importing the plugin fails.
+ARG VLLM_COMMIT=5df63a7203
+ARG VLLM_ASCEND_COMMIT=bd42eea
+ARG TORCH_VERSION=2.10.0
+ARG TORCH_NPU_VERSION=2.10.0.post7
+ARG TORCHVISION_VERSION=0.25.0
+ARG AFD_SOC_VERSION=ascend910b2
+ARG AFD_REF=a2-mc2-connector
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git cmake ninja-build \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/afd
+
+# The image's own editable vLLM outranks site-packages on PYTHONPATH, so the
+# 0.32 build below would be shadowed by it at import time. Strip it everywhere
+# the image sets it.
+ENV PYTHONPATH=""
+
+# --no-deps throughout: every version here is pinned deliberately and pip's
+# resolver would undo that by pulling vLLM's aarch64 torch pin back in.
+RUN pip install --no-cache-dir --no-deps \
+        "torch==${TORCH_VERSION}" \
+        "torch-npu==${TORCH_NPU_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}"
+
+RUN git clone https://github.com/vllm-project/vllm.git /opt/afd/vllm \
+    && git -C /opt/afd/vllm checkout "${VLLM_COMMIT}" \
+    && VLLM_TARGET_DEVICE=empty pip install --no-cache-dir --no-deps -e /opt/afd/vllm
+
+RUN git clone https://github.com/vllm-project/vllm-ascend.git /opt/afd/vllm-ascend \
+    && git -C /opt/afd/vllm-ascend checkout "${VLLM_ASCEND_COMMIT}" \
+    && . /usr/local/Ascend/ascend-toolkit/set_env.sh \
+    && pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/afd/vllm-ascend
+
+# The plugin's own A2 operators. AFD_BUILD_ASCEND_OPS=1 runs msopgen, which
+# needs the toolkit on PATH -- hence set_env.sh -- and --no-build-isolation,
+# without which msopgen is not visible to the build.
+COPY . /opt/afd/afd-plugin
+RUN . /usr/local/Ascend/ascend-toolkit/set_env.sh \
+    && cd /opt/afd/afd-plugin \
+    && AFD_BUILD_ASCEND_OPS=1 SOC_VERSION="${AFD_SOC_VERSION}" \
+       pip install --no-cache-dir --no-deps --no-build-isolation -e .
+
+# Fail the build rather than ship an image whose operators are absent or whose
+# versions drifted. No NPU is needed to load the shared object.
+RUN . /usr/local/Ascend/ascend-toolkit/set_env.sh \
+    && python -c "\
+from importlib.metadata import version; \
+import torch; \
+assert version('vllm') == '0.32.0', version('vllm'); \
+assert torch.__version__.startswith('2.10.0'), torch.__version__; \
+from afd_plugin.compat.npu import ensure_afd_ascend_ops_loaded as load; load(); \
+assert torch.ops.afd_ascend.a2e is not None; \
+assert torch.ops.afd_ascend.e2a is not None; \
+print('afd ascend ops present; vllm', version('vllm'))"
+
+ENV PYTHONPATH=""
+WORKDIR /opt/afd/afd-plugin
+ENTRYPOINT []
