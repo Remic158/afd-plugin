@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
+    CAMP2P_FAMILY_CONNECTORS,
     AFDConfig,
     is_afd_async_dp,
     parse_afd_config,
@@ -66,7 +67,7 @@ def fail_if_unsupported_npu_afd_features(
             extra_info,
             is_dsv4=is_dsv4,
         )
-    if afd_config.connector == CAMP2P_CONNECTOR:
+    if afd_config.connector in CAMP2P_FAMILY_CONNECTORS:
         from afd_plugin.connectors.npu.camp2p import CAMP2PExtraInfo
 
         if not isinstance(extra_info, CAMP2PExtraInfo):

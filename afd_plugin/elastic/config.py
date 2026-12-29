@@ -7,7 +7,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from afd_plugin.config import AFDConfig, parse_afd_config, parse_optional_afd_config
+from afd_plugin.config import (
+    CAMP2P_FAMILY_CONNECTORS,
+    AFDConfig,
+    parse_afd_config,
+    parse_optional_afd_config,
+)
 from afd_plugin.v1.worker.cuda_graph import validate_cuda_graph_mode
 
 if TYPE_CHECKING:
@@ -124,7 +129,7 @@ def validate_elastic_config(config: VllmConfig) -> ElasticTopology:
             "(VLLM_USE_V2_MODEL_RUNNER=1, the default since vLLM 0.30)."
         )
     if not config.model_config.enforce_eager:
-        if afd.connector == "CAMP2pAFDConnector":
+        if afd.connector in CAMP2P_FAMILY_CONNECTORS:
             # Ascend only, for a reason a user can act on. The N:1 fanout
             # publishes one uniform row count per step taken from the runtime
             # DP metadata tensor (connector.py:_dp_token_counts), which a
@@ -189,11 +194,13 @@ def validate_elastic_config(config: VllmConfig) -> ElasticTopology:
         raise ValueError(
             "Elastic AFD does not support speculation, LoRA, KV transfer, sleep"
         )
-    if afd.connector not in ("P2pNcclAFDConnector", "CAMP2pAFDConnector"):
+    if afd.connector not in ("P2pNcclAFDConnector", *CAMP2P_FAMILY_CONNECTORS):
         raise ValueError(
-            "Elastic AFD currently requires P2pNcclAFDConnector (CUDA) or "
-            "CAMP2pAFDConnector (Ascend NPU; the stateless HCCL EEP group "
-            "qualification is provided by vllm-ascend feat/eep-device-group)."
+            "Elastic AFD currently requires P2pNcclAFDConnector (CUDA) or a "
+            "CAMP2P-family connector (Ascend NPU: CAMP2pAFDConnector, or "
+            "MC2AFDConnector where the a2e/e2a operators are unavailable; the "
+            "stateless HCCL EEP group qualification is provided by vllm-ascend "
+            "feat/eep-device-group)."
         )
     return topology
 

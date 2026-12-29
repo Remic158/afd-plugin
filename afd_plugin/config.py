@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 AFD_ADDITIONAL_CONFIG_KEY: Final[str] = "afd"
 AFD_ASYNC_CONNECTOR: Final[str] = "CAMAsyncAFDConnector"
 CAMP2P_CONNECTOR: Final[str] = "CAMP2pAFDConnector"
+MC2_CONNECTOR: Final[str] = "MC2AFDConnector"
 DEEPEP_M2N_CONNECTOR: Final[str] = "DeepEPM2NAFDConnector"
 DEEPEP_M2N_CONNECTORS: Final[tuple[str, ...]] = (DEEPEP_M2N_CONNECTOR,)
 AFDRole = Literal["attention", "ffn"]
@@ -29,7 +30,17 @@ SUPPORTED_AFD_CONNECTORS: Final[tuple[str, ...]] = (
     "P2pNcclAFDConnector",
     DEEPEP_M2N_CONNECTOR,
     CAMP2P_CONNECTOR,
+    MC2_CONNECTOR,
     AFD_ASYNC_CONNECTOR,
+)
+# Connectors that follow CAMP2P's contract: the same topology, control plane,
+# DP-metadata channel and FFN-side gate. MC2AFDConnector subclasses
+# CAMP2pAFDConnector and swaps only the transport operators, so every check
+# about that contract applies to both. Checks about CAMP2P's own ids channel or
+# its Attention-side gate do not, and keep naming CAMP2P_CONNECTOR alone.
+CAMP2P_FAMILY_CONNECTORS: Final[tuple[str, ...]] = (
+    CAMP2P_CONNECTOR,
+    MC2_CONNECTOR,
 )
 
 _ALIASES: Final[dict[str, str]] = {
@@ -360,6 +371,8 @@ __all__ = [
     "AFD_ADDITIONAL_CONFIG_KEY",
     "AFDRole",
     "CAMP2P_CONNECTOR",
+    "CAMP2P_FAMILY_CONNECTORS",
+    "MC2_CONNECTOR",
     "SUPPORTED_AFD_CONNECTORS",
     "SUPPORTED_AFD_ROLES",
     "connector_extra_config_from_mapping",

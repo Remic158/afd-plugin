@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
-    CAMP2P_CONNECTOR,
+    CAMP2P_FAMILY_CONNECTORS,
     DEEPEP_M2N_CONNECTORS,
     AFDConfig,
     parse_afd_config,
@@ -213,10 +213,10 @@ def validate_npu_model_runner_v2_config(
                     "on Attention"
                 )
             requested_ffn_mode(vllm_config)
-    elif afd_config.connector != CAMP2P_CONNECTOR:
+    elif afd_config.connector not in CAMP2P_FAMILY_CONNECTORS:
         raise RuntimeError(
-            "AFD NPU ModelRunnerV2 requires either synchronous CAMP2pAFDConnector "
-            "or Async CAM",
+            "AFD NPU ModelRunnerV2 requires a synchronous CAMP2P-family "
+            "connector (CAMP2pAFDConnector or MC2AFDConnector) or Async CAM",
         )
     # The sync Attention-side gate limits (connector, target, TP, DBO/ubatching)
     # live in feature_validation and run from both workers before this point.
