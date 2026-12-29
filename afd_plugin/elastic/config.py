@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from afd_plugin.config import (
+    CAMP2P_CONNECTOR,
     CAMP2P_FAMILY_CONNECTORS,
     AFDConfig,
     parse_afd_config,
@@ -129,7 +130,7 @@ def validate_elastic_config(config: VllmConfig) -> ElasticTopology:
             "(VLLM_USE_V2_MODEL_RUNNER=1, the default since vLLM 0.30)."
         )
     if not config.model_config.enforce_eager:
-        if afd.connector in CAMP2P_FAMILY_CONNECTORS:
+        if afd.connector == CAMP2P_CONNECTOR:
             # Ascend only, for a reason a user can act on. The N:1 fanout
             # publishes one uniform row count per step taken from the runtime
             # DP metadata tensor (connector.py:_dp_token_counts), which a
@@ -141,6 +142,14 @@ def validate_elastic_config(config: VllmConfig) -> ElasticTopology:
             # Refusing at startup turns a dead service into an error message.
             # GPU keeps graph support: there the published count is not
             # data-dependent, so capture can bound it.
+            #
+            # This names CAMP2P alone, not CAMP2P_FAMILY_CONNECTORS, because the
+            # reason is CAMP2P's own sizing mechanism rather than the contract
+            # the family shares. MC2AFDConnector replaced exactly that: its
+            # capacity hint is fixed at init from max_num_batched_tokens and its
+            # per-step row count is the activation tensor's own leading
+            # dimension, which capture already bounds, and nothing in its data
+            # path reads DP metadata to size anything.
             raise ValueError(
                 "Elastic AFD on Ascend NPU (CAMP2pAFDConnector) supports only "
                 "--enforce-eager: graph capture cannot bound the per-step "

@@ -139,6 +139,24 @@ def test_npu_graph_mode_rejected_at_startup(config):
         validate_elastic_config(config)
 
 
+def test_npu_graph_mode_admitted_for_mc2(config):
+    # The eager-only refusal above is about CAMP2P's own sizing mechanism: it
+    # publishes one uniform row count per step out of the runtime DP metadata
+    # tensor, and a captured graph cannot bound a data-dependent value.
+    # MC2AFDConnector replaced that mechanism -- its capacity hint is fixed at
+    # init from max_num_batched_tokens and its per-step row count is the
+    # activation tensor's own leading dimension -- so the reason does not
+    # transfer and neither should the refusal.
+    config.additional_config["afd"]["connector"] = "MC2AFDConnector"
+    config.parallel_config.worker_cls = "afd_plugin.v1.worker.npu.AFDNPUAttentionWorker"
+    config.model_config.enforce_eager = False
+    config.compilation_config = SimpleNamespace(
+        mode=SimpleNamespace(name="VLLM_COMPILE"),
+        cudagraph_mode=SimpleNamespace(name="FULL_DECODE_ONLY"),
+    )
+    assert validate_elastic_config(config) == ElasticTopology(2, 1)
+
+
 def test_unqualified_connector_is_explicit(config):
     config.additional_config["afd"]["connector"] = "CAMAsyncAFDConnector"
     config.parallel_config.worker_cls = "afd_plugin.v1.worker.npu.AFDNPUAttentionWorker"
