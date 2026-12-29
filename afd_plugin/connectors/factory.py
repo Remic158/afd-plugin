@@ -104,6 +104,11 @@ AFDConnectorFactory.register_connector(
     "CAMP2pAFDConnector",
 )
 AFDConnectorFactory.register_connector(
+    "MC2AFDConnector",
+    "afd_plugin.connectors.npu.mc2",
+    "MC2AFDConnector",
+)
+AFDConnectorFactory.register_connector(
     "CAMAsyncAFDConnector",
     "afd_plugin.connectors.npu.async_cam",
     "CAMAsyncAFDConnector",
