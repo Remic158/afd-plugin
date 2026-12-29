@@ -126,3 +126,36 @@ whole 2:2-against-2:1 difference sat in the Attention rank's combine window,
 
 If instead the combine gap mostly vanishes at one row, the F > 1 cost is per-row
 after all and the model's fixed term is wrong.
+
+## Against the 8 req/s control run, which the fit never saw
+
+Fitted on the four burst topologies only, then run against `c1hl-control`: 3,920
+Poisson arrivals at 8 req/s on 2:2, using its own arrival times.
+
+| | measured | simulated |
+|---|---|---|
+| TTFT p50 | 0.813 s | 0.816 s |
+| TTFT p90 | 1.047 s | 1.068 s |
+| p90 − p50 | 0.234 s | 0.252 s |
+| attainment at TTFT 1.0 s | 0.854 | 0.826 |
+
+Across TTFT bounds of 0.9, 1.0, 1.1 and 1.2 s the simulated attainment tracks the
+measured within 3 points.
+
+**One parameter was tuned to this run and must be declared**: the fixed
+first-token overhead, the part of TTFT before the first prefill step. Taken from a
+lone request in the sweep it would be 0.356 s, and 0.27 s matches here. The spread
+`p90 − p50` is not affected by it — the overhead shifts both equally — so the
+queueing behaviour is matched out of sample while the offset is not.
+
+### Why attainment at a 1.0 s TTFT bound should not be reported
+
+The deployment's own p90 is 1.047 s, so the bound cuts through the distribution
+where it is steepest. Moving the overhead over its plausible range, 0.20 to 0.356 s,
+moves attainment from 0.902 to 0.687 while TTFT p50 moves by 0.156 s. A 10% error
+in a latency becomes a 20-point error in attainment.
+
+Measured attainment is just as sensitive: 0.696 at a 0.9 s bound, 0.854 at 1.0 s,
+0.938 at 1.1 s. So an A:F comparison reported as attainment at 1.0 s is reporting
+where the bound happens to fall. Report goodput, or attainment at a bound clear of
+p90, and give the TTFT distribution alongside.
