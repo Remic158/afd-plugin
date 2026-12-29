@@ -46,6 +46,8 @@ inherited unchanged from :class:`CAMP2pAFDConnector`.
 
 from __future__ import annotations
 
+import os
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
@@ -71,6 +73,44 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
+
+# Per-phase timing, off unless AFD_MC2_TIMING is set. It is off by default
+# because reading the clock around a collective means synchronizing the device
+# first, which serializes what the runtime would otherwise overlap: the numbers
+# are a diagnostic, not a measurement to quote as the deployment's cost.
+#
+# What it buys: on an Attention rank, dispatch is the A->F transfer and combine
+# blocks until the FFN side answers, so combine covers the FFN's own work. On
+# an FFN rank the two are reversed. Running both roles gives the split of a
+# step between the roles, which a flat total cannot show.
+_TIMING_ENABLED: Final = bool(os.environ.get("AFD_MC2_TIMING"))
+_TIMING_EVERY: Final = int(os.environ.get("AFD_MC2_TIMING_EVERY", "480"))
+_timings: dict[str, list[float]] = {}
+_timing_calls = 0
+
+
+def _record_phase(phase: str, seconds: float) -> None:
+    """Accumulate one phase sample and report every _TIMING_EVERY calls."""
+    global _timing_calls
+    _timings.setdefault(phase, []).append(seconds)
+    _timing_calls += 1
+    if _timing_calls % _TIMING_EVERY:
+        return
+    parts = []
+    for name in sorted(_timings):
+        samples = sorted(_timings[name])
+        if not samples:
+            continue
+        total = sum(samples)
+        mid = samples[len(samples) // 2]
+        parts.append(
+            f"{name} n={len(samples)} p50={mid * 1e3:.2f}ms total={total:.3f}s"
+        )
+    # WARNING, not INFO: vLLM attaches a handler only to its own logger
+    # hierarchy, so an INFO from an afd_plugin module is dropped silently.
+    logger.warning("AFD MC2 phase timing: %s", " | ".join(parts))
+    _timings.clear()
+
 
 # One placeholder row is enough for a rank that contributes nothing: the
 # operator rejects an empty leading dimension, and a masked row never leaves
@@ -222,6 +262,26 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         ubatch_idx: int,
     ) -> MC2TransferState:
         """Run one dispatch and keep what the matching combine will need."""
+        if not _TIMING_ENABLED:
+            return self._dispatch_inner(
+                rows_in, dest_expert=dest_expert, ubatch_idx=ubatch_idx
+            )
+        torch.npu.synchronize()
+        start = time.perf_counter()
+        state = self._dispatch_inner(
+            rows_in, dest_expert=dest_expert, ubatch_idx=ubatch_idx
+        )
+        torch.npu.synchronize()
+        _record_phase(f"{self.afd_config.role}.dispatch", time.perf_counter() - start)
+        return state
+
+    def _dispatch_inner(
+        self,
+        rows_in: torch.Tensor,
+        *,
+        dest_expert: int,
+        ubatch_idx: int,
+    ) -> MC2TransferState:
         if self._npu_ops is None:
             raise RuntimeError("MC2 connector is not initialized")
         rows = int(rows_in.shape[0])
@@ -283,6 +343,22 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         ubatch_idx: int,
     ) -> torch.Tensor:
         """Run the combine that mirrors this rank's dispatch."""
+        if not _TIMING_ENABLED:
+            return self._combine_inner(payload, state, ubatch_idx=ubatch_idx)
+        torch.npu.synchronize()
+        start = time.perf_counter()
+        result = self._combine_inner(payload, state, ubatch_idx=ubatch_idx)
+        torch.npu.synchronize()
+        _record_phase(f"{self.afd_config.role}.combine", time.perf_counter() - start)
+        return result
+
+    def _combine_inner(
+        self,
+        payload: torch.Tensor,
+        state: MC2TransferState,
+        *,
+        ubatch_idx: int,
+    ) -> torch.Tensor:
         if self._npu_ops is None:
             raise RuntimeError("MC2 connector is not initialized")
         if state.assist_info is None or state.ep_recv_counts is None:
