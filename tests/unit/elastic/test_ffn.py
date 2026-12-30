@@ -220,3 +220,132 @@ def test_spawn_reuses_replaced_actors_bundles(config, monkeypatch):
     assert len(manager.actors) == 2
     # Nothing was released: the surplus was zero.
     assert removed == []
+
+
+def _release_role_harness(monkeypatch, *, reset_env=None):
+    """Drive FFNActor.release_role with every heavy dependency doubled.
+
+    tests/unit must run on a host with neither vLLM, torch nor vllm_ascend, so
+    the seams are stubbed and the test asserts on the *order* of the calls that
+    reach them, which is the whole content of the fix.
+    """
+    from afd_plugin.elastic.ffn import FFNActor
+
+    calls: list[str] = []
+
+    torch_mod = types.ModuleType("torch")
+    torch_mod.npu = SimpleNamespace(empty_cache=lambda: calls.append("empty_cache"))
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+
+    vllm_ps = types.ModuleType("vllm.distributed.parallel_state")
+    vllm_ps.cleanup_dist_env_and_memory = lambda: calls.append("cleanup_dist_env")
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(
+        sys.modules, "vllm.distributed", types.ModuleType("vllm.distributed")
+    )
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", vllm_ps)
+
+    ascend_ps = types.ModuleType("vllm_ascend.distributed.parallel_state")
+    ascend_ps.destroy_ascend_model_parallel = lambda: calls.append("destroy_ascend_mp")
+    ascend_ps.model_parallel_initialized = lambda: True
+    monkeypatch.setitem(sys.modules, "vllm_ascend", types.ModuleType("vllm_ascend"))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.distributed",
+        types.ModuleType("vllm_ascend.distributed"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.distributed.parallel_state", ascend_ps
+    )
+
+    if reset_env is None:
+        monkeypatch.delenv("VLLM_AFD_RESET_ASCEND_MP", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_AFD_RESET_ASCEND_MP", reset_env)
+    monkeypatch.delenv("VLLM_AFD_ABORT_HCCL_ON_RELEASE", raising=False)
+
+    actor = FFNActor.__new__(FFNActor)
+    actor.executor = SimpleNamespace(shutdown=lambda: calls.append("executor_shutdown"))
+    monkeypatch.setattr(FFNActor, "_device_free_gib", lambda self: 0.0, raising=False)
+
+    actor.release_role()
+    return calls
+
+
+def test_release_role_clears_ascend_globals_before_the_world_goes(monkeypatch):
+    # The grow direction deadlocked because init_ascend_model_parallel returns
+    # early on "_MC2 is not None", a process-global that nothing on the elastic
+    # path reset: a survivor rebuilt none of the Ascend groups while the fresh
+    # rank rebuilt all of them and waited forever on a collective new_group.
+    #
+    # Order is the substance here, not just presence. The Ascend auxiliary
+    # groups must be destroyed while the c10d world they were built on is still
+    # alive, which is why this runs before cleanup_dist_env_and_memory -- the
+    # same ordering ffn_faas/platforms/npu/environment.py already uses.
+    calls = _release_role_harness(monkeypatch)
+
+    assert "destroy_ascend_mp" in calls, "a released role must clear the Ascend globals"
+    assert calls.index("destroy_ascend_mp") < calls.index("cleanup_dist_env"), (
+        "the Ascend auxiliary groups must go while their c10d world is still alive"
+    )
+
+
+def test_release_role_reset_can_be_switched_off_for_an_ab(monkeypatch):
+    # VLLM_AFD_RESET_ASCEND_MP=0 restores the pre-fix behaviour so the arm can
+    # be run both ways against one build.
+    calls = _release_role_harness(monkeypatch, reset_env="0")
+
+    assert "destroy_ascend_mp" not in calls
+    assert "cleanup_dist_env" in calls, "the rest of the teardown must be unaffected"
+
+
+def test_release_role_survives_a_raising_destroy(monkeypatch):
+    # A coordinator whose process groups are already gone can raise on destroy.
+    # The globals still have to end up None, or the next
+    # init_ascend_model_parallel returns early all the same and the deadlock is
+    # back -- so the fallback resets them directly rather than giving up.
+    from afd_plugin.elastic.ffn import FFNActor
+
+    calls: list[str] = []
+    torch_mod = types.ModuleType("torch")
+    torch_mod.npu = SimpleNamespace(empty_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    vllm_ps = types.ModuleType("vllm.distributed.parallel_state")
+    vllm_ps.cleanup_dist_env_and_memory = lambda: calls.append("cleanup_dist_env")
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(
+        sys.modules, "vllm.distributed", types.ModuleType("vllm.distributed")
+    )
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", vllm_ps)
+
+    def _boom():
+        raise RuntimeError("process group already destroyed")
+
+    ascend_ps = types.ModuleType("vllm_ascend.distributed.parallel_state")
+    ascend_ps.destroy_ascend_model_parallel = _boom
+    ascend_ps.model_parallel_initialized = lambda: True
+    ascend_ps._MC2 = object()
+    ascend_ps._P_TP = object()
+    monkeypatch.setitem(sys.modules, "vllm_ascend", types.ModuleType("vllm_ascend"))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.distributed",
+        types.ModuleType("vllm_ascend.distributed"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.distributed.parallel_state", ascend_ps
+    )
+    monkeypatch.delenv("VLLM_AFD_RESET_ASCEND_MP", raising=False)
+    monkeypatch.delenv("VLLM_AFD_ABORT_HCCL_ON_RELEASE", raising=False)
+
+    actor = FFNActor.__new__(FFNActor)
+    actor.executor = SimpleNamespace(shutdown=lambda: None)
+    monkeypatch.setattr(FFNActor, "_device_free_gib", lambda self: 0.0, raising=False)
+
+    actor.release_role()
+
+    assert ascend_ps._MC2 is None, (
+        "the global that gates the early return must end up None"
+    )
+    assert ascend_ps._P_TP is None
+    assert "cleanup_dist_env" in calls, "a raising destroy must not abort the teardown"
