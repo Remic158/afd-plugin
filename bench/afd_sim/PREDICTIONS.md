@@ -372,9 +372,30 @@ materially faster.**
   than the write-up currently says rather than flatter.
 - **217 to 224 ms** — 5:1 is confirmed as measured and the plateau top stands.
 
+### A result with the wrong sign needs a correctness check before an explanation
+
+Recorded from the box thread, which nearly lost an arm to it tonight: graph mode on the FFN
+side came out **5.4x faster** where the prediction was that padding would make it ~3x slower.
+Token counts were internally consistent, so it was not the old counting artefact — but a
+captured graph replaying a stale activation buffer instead of waiting for the exchange would
+look exactly the same, and nothing in that arm checked what was actually generated.
+
+The general rule, which belongs beside the one about cheap cells: **when a measurement comes
+back with the opposite sign to the prediction, the first move is to verify the measurement is
+measuring what it claims, not to find a mechanism for it.** A wrong-signed result is far more
+often an instrument fault than a discovery, and writing the explanation first is how the fault
+gets published.
+
+For this work specifically: **nothing in the cost model may use that 5.4x until the output is
+diffed against eager.** Graph mode would change the fixed term, which is 83% of the step, so it
+would move every number in this file — which is exactly why it cannot be taken on trust.
+
 ### Which boot belongs in the paper
 
 The treatments give 4.15 ms per card (preferring the repeat at 3:1), 3.67 (mean of each pair)
 or 3.30 (fastest of each). They answer different questions and the paper should say which it is
 asking: **the mean is what a deployment gets**, since a real deployment draws whichever boot it
 draws, and **the fastest is what the hardware can do.** No conclusion here changes between them.
+State which is being quoted each time, and state the boot count per cell, since the difference
+between 4.15 and 3.30 is a choice only a reader who knows that 2:1 and 5:1 were single boots
+can check.

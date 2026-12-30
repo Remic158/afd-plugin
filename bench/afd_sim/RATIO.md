@@ -74,16 +74,17 @@ Closed-loop measurement at a fixed number in flight, 128 requests per attention 
 256, all three topologies carrying the connector fix. Saturated decode throughput per card is
 just `128 x A / (step x (A + 1))` — no fit, no simulator:
 
-| A:F | step | in flight | tokens/s per card | vs best |
-|---|---|---|---|---|
-| 2:1 | 0.2091 s | 256 | 408.1 | −17.4% |
-| 3:1, first boot | 0.2220 s | 384 | 432.4 | −11.0% |
-| 3:1, repeat | 0.2125 s | 384 | 451.8 | −7.0% |
-| 4:1 | 0.2140 s | 512 | 478.5 | −3.1% |
-| 4:1, repeat | 0.2159 s | 512 | 474.3 | −4.0% |
-| 5:1 | 0.2195 s | 640 | 486.0 | −1.6% |
-| 6:1, first boot | 0.2306 s | 768 | 475.8 | −3.7% |
-| 6:1, repeat | 0.2221 s | 768 | **494.0** | best |
+| A:F | boots | step | in flight | tokens/s per card | vs best |
+|---|---|---|---|---|---|
+| 2:1 | **1** | 0.2091 s | 256 | 408.1 | −16.0% |
+| 3:1 | 2 | 0.2220, 0.2125 s | 384 | 432.4, 451.8 | −7.0% (repeat) |
+| 4:1 | 2 | 0.2140, 0.2159 s | 512 | 478.5, 474.3 | −2.0% (mean) |
+| 5:1 | **1** | 0.2195 s | 640 | 486.0 | best |
+| 6:1 | 2 | 0.2306, 0.2221 s | 768 | 475.8, 494.0 | −0.3% (mean) |
+
+The boot count per cell is given because the per-card slope depends on how repeats are
+combined, and a reader can only check that choice knowing which cells are single boots.
+**2:1 and 5:1 are single boots**; a 5:1 repeat is queued and registered in `PREDICTIONS.md`.
 
 Means by A: **408.1 / 432.4 / 476.4 / 486.0 / 484.9 tokens/s per card.** So there is a steep
 rise from 2:1 to 4:1 of 17%, then **4:1, 5:1 and 6:1 flat within the boot spread**, and the
