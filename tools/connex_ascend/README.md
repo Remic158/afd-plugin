@@ -407,6 +407,35 @@ it or at its top. So the model-parallel reset **buys reachability and no time**,
 which is what the executor teardown predicts and is now a measurement rather than
 a prediction.
 
+**And under load it costs the same requests, which is the number this port is
+aimed at.** The C1 FFN cycle was re-run at 8 req/s with the kept actors enabled,
+3,920 requests per arm, against the same control:
+
+| | control | FFN cycle, kept actors |
+|---|---|---|
+| refused | 0 | **1,449 = 36.96%** |
+| resize windows | -- | 82.3 s + 92.9 s = **175.2 s (36.5% of 480 s)** |
+| TPOT p50 | 0.264 s | 0.263 s |
+| goodput | 7.379 req/s | 4.856 req/s |
+
+Three readings, and the third is the one that matters here. The **refusal
+fraction equals the window fraction for the third time** (36.96% against 36.5%),
+and the goodput ratio is 0.658 against 0.657 in the replace-all run at the same
+load -- so the outage reading reproduces exactly on a different code path.
+**Keeping the actors alive does not reduce refusals**: 37.0% against the
+published 34.3%, windows 175.2 s against 161.5 s. That is inside the baseline
+spread above and the boot followed a container restart, so it should be written
+as no measurable improvement rather than as a regression -- but it must not be
+written as a benefit.
+
+And the reason is in the run's own log, which is why this is evidence rather than
+a null result. **The survivor reloads weights in both directions** -- 53.75 s at
+the shrink and 38.37 s at the grow, with the newcomer's own read taking 22.12 s --
+exactly as `release_role` tearing down the executor predicts. So the window is
+still a weight read with the actors kept, and the 2.02 s transfer measured at the
+top of this file is attacking the term that is actually there. Nothing in the
+resize path has begun to avoid it yet.
+
 **The honest ceiling, which a reviewer will find if we do not state it.** That
 93.8 s grow breaks down from its own timestamps as roughly 8 s of drain, pause and
 release; **7.9 s of Ray actor spawn**; **23.9 s of Python, torch and vLLM import**
