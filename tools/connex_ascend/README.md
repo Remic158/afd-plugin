@@ -396,14 +396,33 @@ to happen after the newcomer is in the group.
 **The honest ceiling, which a reviewer will find if we do not state it.** That
 93.8 s grow breaks down from its own timestamps as roughly 8 s of drain, pause and
 release; **7.9 s of Ray actor spawn**; **23.9 s of Python, torch and vLLM import**
-in the newcomer; **46.7 s of newcomer weight read**; and 7.4 s of connector group
-creation and first dispatch. Substitute this mover's 2.02 s for that read and the
-grow projects to **about 49 s, of which 31.8 s is creating a process and importing
-torch.** So ConneX removes the largest term and then stops being the bottleneck:
-after it lands, the dominant cost is process creation, which no transport can
-touch and which wants warm standby actors instead. The **shrink** has no such
-ceiling, because no new process is created at all -- which is one more reason the
-two directions deserve separate numbers rather than a single headline figure.
+in the newcomer; **46.7 s between the newcomer's distributed-init announce and the
+end of its weight read**; and 7.4 s of connector group creation and first
+dispatch.
+
+Two numbers inside that last term, and the distinction decides the arithmetic:
+vLLM's own loader reports **44.27 s** for the read, while **46.7 s** is what the
+window pays, the extra 2.4 s being model construction and runner setup that
+happens whether the weights arrive from a disk or a fabric. The mover replaces the
+44.27 s, not the 46.7 s. So that interval becomes 2.4 s of setup plus 2.02 s of
+transfer, about 4.4 s, and the grow projects to **≈51.5 s** -- of which **31.8 s
+is creating a process and importing torch.**
+
+**That projection assumes the survivor keeps its weights, and today it does not.**
+The survivor's own 30.54 s reload is currently free because it hides inside the
+newcomer's 44.27 s and finishes about 14 s earlier. Shrink the newcomer's read to
+two seconds and there is nothing left for it to hide inside: the survivor's reload
+becomes the critical path and the grow lands nearer **78 s**. So the mover and the
+weights-resident survivor have to land together to get either number -- the mover
+alone buys about 16 s of a 93.8 s window, and the pair buy 42.
+
+Either way ConneX removes the largest term and then stops being the bottleneck:
+after it lands the dominant cost is process creation, which no transport can touch
+and which wants warm standby actors instead. The **shrink** has no such ceiling,
+because no new process is created at all, and it is also the direction the
+published C1 row already measures -- so it is where a before-and-after lands on
+numbers a reviewer can check. Two directions, two numbers, and the shrink is the
+headline.
 
 The shrink direction remains the simpler case for a different reason: **the whole
 handover happens inside the pre-resize communicator.** Every participant, the
