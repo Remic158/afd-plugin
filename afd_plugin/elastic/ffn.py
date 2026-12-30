@@ -409,10 +409,20 @@ class FFNActorManager:
         # A spare is already a warm process on the very card its bundle holds,
         # so it is strictly better than a fresh actor: no Ray scheduling, no
         # import, and no device attach. Consume spares before reserved bundles.
+        reused = 0
         while self._spares and len(self.actors) < size:
             actor, pg = self._spares.pop(0)
             self.actors.append(actor)
             self.placement_groups.append(pg)
+            reused += 1
+        if reused:
+            # Logged so a fast grow cannot be mistaken for this working: an arm
+            # that shows no line here reused nothing, whatever its window says.
+            logging.getLogger("vllm.afd_elastic_ffn").warning(
+                "AFD spare: grow reused %d warm spare(s), skipping Ray spawn, "
+                "import and device attach for each",
+                reused,
+            )
 
         import ray
         from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -534,6 +544,11 @@ class FFNActorManager:
             # state that made a kept process deadlock on re-entry.
             if len(self._spares) < self._spare_slots():
                 self._spares.append((actor, pg))
+                logging.getLogger("vllm.afd_elastic_ffn").warning(
+                    "AFD spare: keeping the leaving FFN rank warm on the card "
+                    "it vacated (%d held); that card stays reserved",
+                    len(self._spares),
+                )
                 continue
             ray.kill(actor)
             reusable.append(pg)

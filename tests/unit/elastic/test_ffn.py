@@ -3,6 +3,7 @@
 
 import asyncio
 import copy
+import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -559,3 +560,22 @@ def test_shutdown_reaps_spares_so_a_card_does_not_leak(config, monkeypatch):
     assert leaving in killed
     assert leaving_pg in removed
     assert manager._spares == []
+
+
+def test_the_spare_path_says_so_in_the_log(config, monkeypatch, caplog):
+    """A fast grow must not be mistakable for this working. An arm whose log has
+    no reuse line reused nothing, whatever its window says."""
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    monkeypatch.setenv("VLLM_AFD_FFN_SPARE", "1")
+    manager, _, _, _ = _spare_manager(config, monkeypatch, actors=2)
+
+    with caplog.at_level(logging.WARNING, logger="vllm.afd_elastic_ffn"):
+        asyncio.run(manager.spawn(1))
+        assert any(
+            "keeping the leaving FFN rank warm" in r.message for r in caplog.records
+        )
+        caplog.clear()
+        asyncio.run(manager.spawn(2))
+        assert any(
+            "grow reused 1 warm spare" in r.message for r in caplog.records
+        )
