@@ -151,24 +151,39 @@ queueing behaviour is matched out of sample while the offset is not.
 ### Decided: goodput leads (Remi, 2026-12-30)
 
 Goodput is the headline metric; attainment stays as a secondary number at a bound clear of
-p90, and the 1.0 s bound is not used. Applying that to C1, with TPOT bound 0.4 s throughout:
+p90, and the 1.0 s bound is not used. Applying that to C1, with TPOT bound 0.4 s throughout and
+every rate taken over the **declared trace duration**, which is what `analyze.py` uses:
 
-| | offered | served | refused | served req/s | goodput req/s @1.5 s | @1.0 s | TTFT p90 |
-|---|---|---|---|---|---|---|---|
-| **0.4 req/s** control | 186 | 186 | 0 | 0.449 | 0.449 | 0.449 | 0.787 s |
-| attention 2→4→2 | 186 | 145 | 41 | 0.350 | 0.350 | 0.350 | 0.800 s |
-| FFN 2→1→2 | 204 | 110 | 94 | 0.231 | 0.231 | 0.231 | 0.802 s |
-| **8 req/s** control | 3,920 | 3,920 | 0 | 8.171 | 8.156 | 6.976 | 1.046 s |
-| attention 2→4→2 | 3,920 | 3,071 | 849 | 6.401 | 6.386 | 5.815 | 0.990 s |
-| FFN 2→1→2 | 3,920 | 2,577 | 1,343 | 5.371 | 5.355 | 4.879 | 0.989 s |
+| | duration | offered | served | refused | served req/s | goodput req/s @1.5 s | @1.0 s | TTFT p90 |
+|---|---|---|---|---|---|---|---|---|
+| **8 req/s** control | 480 s | 3,920 | 3,920 | 0 | 8.167 | 8.152 | 6.973 | 1.046 s |
+| attention 2→4→2 | 480 s | 3,920 | 3,071 | 849 | 6.398 | 6.383 | 5.812 | 0.990 s |
+| FFN 2→1→2 | 480 s | 3,920 | 2,577 | 1,343 | 5.369 | 5.352 | 4.877 | 0.989 s |
+| **0.4 req/s** control | 420 s | 186 | 186 | 0 | 0.443 | 0.443 | 0.443 | 0.787 s |
+| attention 2→4→2 | 420 s | 186 | 145 | 41 | 0.345 | 0.345 | 0.345 | 0.800 s |
+| FFN 2→1→2 | **480 s** | **204** | 110 | 94 | 0.229 | 0.229 | 0.229 | 0.802 s |
 
-**At a bound clear of p90, goodput and served rate are the same to within 0.2%** — 8.156
-against 8.171 for the control. So the resize cost shows up entirely as refusals and not at all
-as latency degradation, which is C1's "outage, not a slowdown" finding stated in the metric
-rather than argued alongside it. One attention cycle costs 22% of goodput at both load levels;
-one FFN cycle costs 49% at 0.4 req/s and 34% at 8 req/s.
+**The 8 req/s set carries the headline and the 0.4 req/s set corroborates it, because the
+low-load runs are not matched**: its FFN arm ran 480 s and was offered 204 requests against the
+other two arms' 420 s and 186, so it saw 0.425 req/s against their 0.443 — a 4% difference in
+offered load. The 8 req/s set is matched exactly, 480 s and 3,920 arrivals in all three arms.
+The low-load FFN figure is still sound (48.3% of goodput lost against that run's own window
+fraction of 235.7/480 = 49.1%), but it should not sit beside the others as an equal.
 
-**What the old bound was doing**: at 1.0 s the control's own goodput drops from 8.156 to 6.976,
+**Headline: one attention resize cycle costs 21.7% of goodput at 8 req/s and 22.1% at 0.4 req/s;
+one FFN cycle costs 34.4% and 48.3%.** At 8 req/s all three measures agree: goodput losses of
+21.7% and 34.4% against refusal fractions of 21.7% and 34.3% and window fractions of 21.2% and
+33.6%.
+
+**What goodput buys here, stated plainly so it does not look reached after the fact.** At a
+bound clear of p90 every served request meets the SLO, so goodput reduces to throughput and the
+metric carries no latency information of its own. That is the finding, not a weakness of the
+metric: goodput *would* have separated refusals from latency degradation had there been any, and
+there is none — TPOT p50 is 0.272 s in all three arms. Goodput and served rate agree to within
+0.2% (8.152 against 8.167), which is C1's "outage, not a slowdown" conclusion restated as an
+identity rather than argued beside the table.
+
+**What the old bound was doing**: at 1.0 s the control's own goodput falls from 8.152 to 6.973,
 so the bound alone discards 14% of a deployment that refused nothing. Every arm paid that, which
 is why the comparison was sound but the levels were not quotable.
 
