@@ -242,8 +242,13 @@ membership changes mid-step". `connex.ep` is the closest thing in the
 repository and it is still placement *within* a fixed EP group: it changes
 which rank serves an expert, never how many ranks the all-to-all spans.
 
-That remains a real mismatch. What it is **not** is a reason the port cannot
-help, and an earlier draft of this file said it was. See below.
+That remains a real mismatch of models. What it is **not** is a reason the
+port cannot help, and an earlier draft of this file said it was. It is also
+not what blocked a kept actor from rejoining: that turned out to be
+process-global state in the serving stack, not communicator membership. Keep
+the two apart -- the granularity mismatch is about what ConneX's primitives
+express, and it would stand even on a fabric that allowed membership changes
+freely.
 
 ## What the port is worth to the paper
 
@@ -324,46 +329,58 @@ the mover and the placement epochs that make the handover safe to route
 against; the plugin has to supply the survivor who is still holding the
 weights when it starts.
 
-**Which direction that is available in, as of 2026-12-29 21:27.** Keeping FFN
-actors alive was then tested inside the real deployment, and the two
-directions do not behave alike:
+**Which direction that is available in, as of 2026-12-30 00:18.** Keeping FFN
+actors alive was tested inside the real deployment. For most of a night the two
+directions did not behave alike -- a shrink re-entered and served, a grow failed
+every time from a clean boot -- and the cause turned out to be worth more than
+the symptom.
 
-* **Shrink works.** A kept `FFNActor` re-enters and serves, because no fresh
-  peer has to find it. This is also the direction that matters: it is the
-  138.9 s window, and it is where a survivor needs the leaving rank's 27 GiB.
-* **Grow fails, reproducibly and from a clean boot**, and the cause is open.
-  The kept rank roots and listens correctly; the fresh rank never completes
-  the rendezvous, and the root times out after exactly 120 s --
-  `EI0015 ... no rank in the communicator can connect to the root node ...
-  total connected num is [1]`. CANN rejects any `HCCL_CONNECT_TIMEOUT` below
-  120 s, so that floor is the operator's, not a chosen default.
+**A kept process cannot re-enter a collective init that is guarded by
+process-global state it still holds.** `vllm_ascend.distributed.parallel_state`
+keeps eleven module-level group globals, and
+`init_ascend_model_parallel()` opens with `if model_parallel_initialized():
+return`, where that predicate is `_MC2 is not None`. The only production caller
+of `destroy_ascend_model_parallel()` anywhere in the stack is the FaaS platform
+path, and vLLM's `cleanup_dist_env_and_memory()` has no way to reach it. So a
+surviving FFN actor finished its release with `_MC2` still set, returned early
+on re-init, and **created none of the Ascend groups while the fresh rank created
+all of them.** Those are `new_group` calls, collective over the whole world, so
+the newcomer blocked on one the survivor would never join -- with the store
+connections established in both directions and nothing to log on either side.
 
-  What has been eliminated, each by a run or by reading: HCCL window size and
-  `HCCL_BUFFSIZE` alignment (a grow fails at 2048/512, 512/512, 256/256 and
-  with no `pg_options` at all, while a shrink works at 256/256); device memory
-  (the card is ~60 GB free throughout, since release empties it in 11 s);
-  communicator history, zero-communicator state, rendezvous direction and
-  options, over seven bare-process arms that all pass; per-thread device
-  context; the weight-loader file lock, which a local model directory never
-  takes; and the newcomer being mid-checkpoint, ruled out by eleven samples
-  showing no open `.safetensors` and no disk wait. The
-  `gRsCb is NULL` / `GetLocalHostIP` / `server[0.0.0.0]` lines that looked
-  like the cause belong to a *teardown* plog written minutes after the
-  failure, and are absent from a successful shrink's plog entirely.
+Calling `destroy_ascend_model_parallel()` on a survivor before
+`cleanup_dist_env_and_memory()` fixes it: **grow 4:1 -> 4:2 now returns 200 in
+93.8 s with no rendezvous errors**, with two FFN pids in the run rather than
+four, and the survivor logging that the globals *were* set when it released. A
+shrink in the same build still works.
 
-  Recorded here because a reader will otherwise re-derive the same dead ends.
-  The live question is narrow: between joining the store and the root's
-  timeout, where is the newcomer.
+Three things that were ruled out along the way, recorded so a reader does not
+re-derive them: HCCL window size and `HCCL_BUFFSIZE` alignment (a grow failed at
+2048/512, 512/512, 256/256 and with no `pg_options` at all); device memory (the
+card is ~60 GB free throughout, since release empties it in 11 s); and arrival
+skew, killed twice over -- `HCCL_CONNECT_TIMEOUT` raised from CANN's 120 s floor
+to 600 s still failed at 637.7 s, and the working run shows the **same 27 s
+skew** between the two ranks as every failing one. The
+`gRsCb is NULL` / `GetLocalHostIP` / `server[0.0.0.0]` lines that looked like the
+cause belong to a teardown plog written minutes after the failure, and are
+absent from a successful shrink's plog entirely.
 
-The mover is unaffected on a shrink and blocked on a grow, for a reason worth
-writing down: **on a shrink the whole handover happens inside the pre-resize
-communicator.** Every participant -- the survivor and the rank that is about
-to leave -- is already a member, so the per-pair subgroups can be built
-before the world narrows and no new rendezvous is needed. On a grow the
-receiver is by definition a fresh process that must first join a group with
-the survivor, which is exactly the failing case. So the mover's grow path
-inherits whatever fixes that rendezvous and cannot be designed around it from
-this side.
+**What this means for the mover, and the distinction matters.** The grow path is
+now *reachable* -- a fresh rank can join a group with a survivor -- but it is not
+yet cheap: `release_role` still tears down the executor, so the survivor reloaded
+weights for 30.54 s, and 93.8 s is a working grow rather than a fast one. The
+shrink direction remains the simpler case for a different reason: **the whole
+handover happens inside the pre-resize communicator.** Every participant, the
+survivor and the rank about to leave, is already a member, so the per-pair
+subgroups can be built before the world narrows and no new rendezvous is needed
+at all.
+
+**And it sharpens what the paper should claim.** "HCCL fixes communicator
+membership at creation" is true, and it was never what stopped us. The blocker
+was process-global state in the serving stack, surviving a teardown that every
+other participant performed by exiting. That is a seamlessness bug of exactly
+the kind this paper is about, and it has nothing to do with the network --
+which leaves the ConneX limitation below standing on its own, where it belongs.
 
 So the honest summary for the venue is two-sided, and both sides are results:
 
@@ -374,7 +391,9 @@ So the honest summary for the venue is two-sided, and both sides are results:
 * **Negative, and precise:** it cannot bring its failure-time guarantees
   with it, because the one-sided read its design rests on has no
   implementation on this accelerator. Planned resize gets cheap; failure
-  recovery still reads the checkpoint.
+  recovery still reads the checkpoint. Note this is the only limitation here
+  that is about the network. Everything else that blocked a resize on this
+  stack turned out to be software state in the serving framework.
 
 ## Status
 
@@ -387,6 +406,7 @@ Not yet done: binding `store_from_moe_layers` and `reshard_fetch` to a live
 `AFDQwen3MoeForCausalLM` inside a running deployment. `prepare_layer` is
 where that binding goes -- the real caller has to point the model's own
 expert parameters at the new storage, which nothing in here can do for it.
-The elastic resize path itself (sparing survivors `release_roles()`, and the
-`rootInfo` root for a grow) is deliberately not touched here; it is the other
-half of the same mechanism and is owned alongside this one.
+The elastic resize path itself is deliberately not touched here -- sparing
+survivors the executor teardown, and the Ascend model-parallel reset that now
+lets a grow complete, are the other half of the same mechanism and are owned
+alongside this one.
