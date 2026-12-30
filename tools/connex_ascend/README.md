@@ -587,11 +587,26 @@ the same work as the prerequisite for 45% does not.
 
 Either way ConneX removes the largest term and then stops being the bottleneck:
 after it lands the dominant cost is process creation and interpreter warm-up,
-which no transport can touch. Warm standby actors are the answer to the first
-term but only part of the second: `FFNActor.__init__` runs at handle creation, so
-a standby pays the 7.9 s spawn early, but the heavy imports are method-local to
-`initialize_role` and do not happen until it is called. A standby therefore needs
-an explicit pre-import to reach the 23.9 s. The **shrink** has no such ceiling,
+which no transport can touch. Substituting the one-sided 1.38 s for the mover's
+2.02 s moves that projection by six tenths of a second, which is the clearest
+statement of where the bytes now sit in this problem: nowhere.
+
+**And the standby question is measured rather than argued, in both halves.** Ray
+starts the actor's process **eagerly** -- the newcomer's plog filename puts its
+start 3.8 s after the prespawn call, where a lazy start would have shown nothing
+until `initialize_role` -- so the two terms are 3.8 s of spawn and 25.2 s of
+import, and the import is the one that matters. But a standby created at resize
+time buys **nothing**: measured at **90.9 s against a 90.1 s control**, 0.8 s
+worse and inside the window spread, because `prespawn()` fires in the same second
+as the survivor's release, so the 25.2 s of importing begins only once the old
+topology is already gone. Nor can it be fixed by calling it earlier: drain, pause
+and release together are about 8 s against 29 s of spawn plus import, so there is
+not enough window to hide it in.
+
+What the arithmetic actually asks for is a **permanently warm spare** -- a
+process that imports once at boot and is handed a device when one is needed,
+costing host memory and no device. That is a different change from a
+resize-time prespawn, and it is the only remaining way to reach the 25.2 s. The **shrink** has no such ceiling,
 because no new process is created at all, and it is also the direction the
 published C1 row already measures -- so it is where a before-and-after lands on
 numbers a reviewer can check. Two directions, two numbers, and the shrink is the
