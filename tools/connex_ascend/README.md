@@ -15,7 +15,10 @@ disaggregation axis, and a record of what it buys and where it stops.
 Short version: **it buys the expensive half.** Its mover carries a whole FFN
 rank's experts between two live FFN processes in 2.02 s where the baseline
 resize spends 119.8 s reading the same weights off disk. What it cannot buy is
-failure recovery, because Ascend gives us no one-sided reads.
+failure recovery -- not because Ascend lacks one-sided reads, but because the
+fabric they need is not configured in this container and ConneX's read path has
+no Ascend backend written for it. That distinction is stated carefully in
+section 1, because the whole negative result rests on it.
 
 ## Layout
 
@@ -125,16 +128,36 @@ larger table.
 
 ## What does not port, and why
 
-### 1. One-sided reads do not exist for us on this hardware
+### 1. One-sided reads are unavailable to us -- a testbed limit, not an Ascend one
 
-ConneX's data plane is `connex-rs`: Rust over UCX, RDMA, GPUDirect. None of
-that exists on Ascend. Its documented fallback is the Mooncake Transfer
-Engine, and `mooncake-transfer-engine-npu` is installed on the box -- but
-Mooncake's Ascend transports (`ascend_direct`, built on CANN's ADXL/HIXL)
-require `/etc/hccn.conf` for the parameter-plane NIC topology, and this
-container has no RoCE fabric exposed (no `hccn.conf`, no `hccn_tool`).
+**Stated precisely, because an earlier draft of this file overclaimed it.**
+Ascend *does* have one-sided transfer, and it is present in the stack we are
+running. CANN 9.3.0.P253 on this box ships **HIXL** (`libcann_hixl.so`,
+`include/hixl/hixl.h`, a Python binding) and the **ADXL** engine headers, whose
+API is the registered-memory shape a one-sided read needs: `RegisterMem` /
+`DeregisterMem`, a `TransferReq` posted against a remote engine, and
+`GetTransferStatus` / `GetNotifies` to complete it. `libhccl.so` exports
+`HcclGetRemoteBuff`, `HcclChannelGetRemoteMems`, `HcclCommMemReg` and
+`HcclDevMemAcquire`. vllm-ascend's own KV-pool guide documents Mooncake's
+`protocol: ascend` path -- HIXL underneath -- on the **800I/800T A2 series**,
+which is this chip, and describes "HCCL one-sided connections" created lazily
+with a one-sided listen port. So the capability exists on this hardware
+generation and is shipped in the CANN we are running.
 
-What is left is HCCL, which has no remote memory access at all. So
+What is missing is the **fabric configuration**: `/etc/hccn.conf` and
+`hccn_tool` are both absent from this rented container, so the device RoCE NICs
+have no addresses and the A2 direct-transmission path documented for that series
+(`HCCL_IF_IP`, `HCCL_SOCKET_IFNAME`, `HCCL_INTRA_ROCE_ENABLE=1`) cannot be
+brought up. `mooncake-transfer-engine-npu` 0.3.14.post1 is installed and
+unusable for the same reason.
+
+The second half of the gap is ConneX's own, and it is not about this box:
+`connex-rs` is Rust over UCX with RDMA and GPUDirect, and has **no Ascend
+backend**. Reaching HIXL from ConneX means writing one -- real work nobody has
+done, not a one-line transport swap.
+
+So what is left to us is HCCL's collective API, which offers no remote memory
+access of its own. So
 `HCCLReadTransport` implements a "read" as an RPC: the reader asks the owner
 for a byte range over ZeroMQ and the owner answers with `dist.send` while the
 reader posts `dist.recv`. The bytes cross the same fabric, and for a
@@ -147,13 +170,22 @@ which is what lets a transfer finish for the survivors and what lets a reader
 pull state out of a peer that is already failing. An RPC-served read needs
 the owner alive, scheduled and cooperating.
 
-**This is the gap that survives the port, and it is the one to state in the
-paper.** On Ascend, experts can be pulled from a rank that is *leaving* but
-not from one that has *failed*. ConneX's elasticity survives; its failover
-does not. Planned resize becomes cheap; failure recovery still reads the
-checkpoint. The limitation has a mechanism behind it -- absence of remote
-memory access in the only collective library available -- rather than being
-something we merely observed.
+**This is the gap that survives the port -- scoped to what we can actually
+show.** On *our testbed*, experts can be pulled from a rank that is *leaving*
+but not from one that has *failed*: ConneX's elasticity survives, its failover
+does not, planned resize becomes cheap and failure recovery still reads the
+checkpoint. The mechanism behind that is an RPC-served read needing a live,
+scheduled owner -- not an architectural absence of remote memory access on
+Ascend, which the paragraphs above show would be wrong.
+
+The claim the paper can make without a one-sided deployment to measure is
+therefore the narrower one: **the read path ConneX's failover rests on has no
+Ascend implementation today, and the fabric it would run over is not
+configurable in a rented container** -- so a port that keeps elasticity and
+loses failover is what a practitioner gets now. Settling whether HIXL closes it
+needs a box with `hccn.conf` and configured device IPs, which this is not. If we
+get one, that is a measurement; until then the write-up says testbed, not
+architecture.
 
 ### 2. The shrink handover cannot be expressed in upstream's API at all
 
@@ -420,21 +452,51 @@ aimed at.** The C1 FFN cycle was re-run at 8 req/s with the kept actors enabled,
 
 Three readings, and the third is the one that matters here. The **refusal
 fraction equals the window fraction for the third time** (36.96% against 36.5%),
-and the goodput ratio is 0.658 against 0.657 in the replace-all run at the same
-load -- so the outage reading reproduces exactly on a different code path.
+and **within this one run the goodput ratio, the served-rate ratio and
+1 - the refusal fraction agree to three decimals: 0.630, 0.630, 0.6304.** That is
+the same law demonstrated inside a single run rather than across two, which is
+the stronger form of it.
 **Keeping the actors alive does not reduce refusals**: 37.0% against the
 published 34.3%, windows 175.2 s against 161.5 s. That is inside the baseline
 spread above and the boot followed a container restart, so it should be written
 as no measurable improvement rather than as a regression -- but it must not be
-written as a benefit.
+written as a benefit. At a matched 1.5 s TTFT bound the goodput ratio is **0.630
+against the replace-all run's 0.657**, 2.7 points worse, which is the same
+2.7 points as the gap between their refusal fractions.
+
+*Withdrawn from the first version of this paragraph*: "the goodput ratio is 0.658
+against 0.657, so the reading reproduces exactly". Those two figures were scored
+at **different TTFT bounds** -- 1.0 s here, because `analyze.py` scores against
+the bound recorded in the trace, against 1.5 s for the baseline -- so they were
+never comparable, and the agreement was the bound flattering the kept-actor arm
+by three points. Caught by the coordinator. What does reproduce across all three
+code paths is refusal fraction against window fraction (22% / 21.2%,
+34.3% / 33.6%, 36.96% / 36.5%).
 
 And the reason is in the run's own log, which is why this is evidence rather than
-a null result. **The survivor reloads weights in both directions** -- 53.75 s at
-the shrink and 38.37 s at the grow, with the newcomer's own read taking 22.12 s --
-exactly as `release_role` tearing down the executor predicts. So the window is
-still a weight read with the actors kept, and the 2.02 s transfer measured at the
-top of this file is attacking the term that is actually there. Nothing in the
-resize path has begun to avoid it yet.
+a null result. **The survivor reloads weights in both directions even with the
+actors kept** -- `Loading weights took 53.75 seconds` at the shrink and
+`38.37 seconds` at the grow, with the newcomer's own read taking 22.12 s --
+exactly as `release_role` tearing down the executor predicts.
+
+Put as a share rather than as "the window is still a weight read", which
+overstates it: the longest single weight read covers **53.75 s of the 82.3 s
+shrink window (65%)** and **38.37 s of the 92.9 s grow window (41%)**, both at a
+warm page cache. So a weight read is the largest term in each window and the
+majority of only the shrink; the remainder -- drain, pause, Ray, import, warm-up,
+resume -- is what no transport can touch. It is still the term the 2.02 s
+transfer replaces, and nothing in the resize path has begun to avoid it.
+
+**And the ordering is cache-dependent, which the projections below have to
+carry.** In this run the survivor finished *last* at the grow, 17 s after the
+newcomer (02:53:23 against 02:53:40) -- the reverse of the `mpreset-grow` arm the
+51.5 s projection is built on, where the survivor's 30.54 s hid inside the
+newcomer's 44.27 s. The order flipped because this newcomer read from a warm
+cache (22.12 s against 44.27 s) while the survivor's reload stayed long. So "the
+survivor's reload is free in wall-clock terms" holds only while the newcomer's
+read is the slower of the two, and replacing the newcomer's read with a 2.02 s
+transfer is precisely what stops that being true. Replacing only the newcomer's
+read would leave the survivor's ~38 s standing.
 
 **The honest ceiling, which a reviewer will find if we do not state it.** That
 93.8 s grow breaks down from its own timestamps as roughly 8 s of drain, pause and
@@ -499,11 +561,15 @@ So the honest summary for the venue is two-sided, and both sides are results:
   window on real hardware -- measured, bytes verified, with its own
   controller driving the move.
 * **Negative, and precise:** it cannot bring its failure-time guarantees
-  with it, because the one-sided read its design rests on has no
-  implementation on this accelerator. Planned resize gets cheap; failure
-  recovery still reads the checkpoint. Note this is the only limitation here
-  that is about the network. Everything else that blocked a resize on this
-  stack turned out to be software state in the serving framework.
+  with it, because the one-sided read its design rests on has no Ascend
+  implementation -- ConneX's own data plane has no Ascend backend, and the
+  fabric CANN's HIXL would use is not configured in a rented container.
+  Planned resize gets cheap; failure recovery still reads the checkpoint.
+  State this as a limitation of the port and the testbed, **not** of the
+  accelerator: HIXL and ADXL ship in the CANN we run, so a box with
+  `hccn.conf` and device IPs could settle it, and this one cannot.
+  Everything else that blocked a resize on this stack turned out to be
+  software state in the serving framework, not the network.
 
 ## Status
 
