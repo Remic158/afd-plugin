@@ -129,7 +129,14 @@ Azure, now shown to apply across two months of real production traffic too,
 not one cherry-picked hour — **state this as the paper's headline
 limitation, stronger than the Azure finding alone: at real request sizes,
 most hours of a real production trace cannot meet a 1.5 s TTFT bound at any
-A:F ratio, and no amount of resizing fixes it.**
+A:F ratio, and no amount of resizing fixes it.** Mechanism isolated and
+confirmed below ("Replaying real windows"): it's the individual request's
+own prompt length, not output length, and it doesn't need contention — see
+there for the isolated-request test. (Note: the one-hour BurstGPT window
+used for the burstiness hardware confirmation above has a p50 prompt of
+~138 tokens, essentially this project's 128-token default, and is not one
+of the hours driving this 79% figure — it was chosen for its burstiness
+shape, not its request size, and the two tests are independent.)
 
 With that confound removed (fixed 128/32 tokens, native BurstGPT timing),
 the pool-size story is clean: minimum pool is 1 attention card for 1,327 of
@@ -152,14 +159,35 @@ prompt/output sizes, no rate scaling — see `afd_sim/traffic/real_window_sweep.
 to 12:1.** Diagnosing one window (A=6, the busiest 2-minute window): every
 failure is a TTFT miss, zero are TPOT misses; TTFT p50/p90/p99 are
 1.60/2.81/3.90 s against a 1.5 s bound. This is the already-flagged 256-row
-chunked-prefill cap (`afd-ratio-simulator.md`): a median 1,020-token prompt
-needs ~4 prefill steps at budget 256, and the engine's plan() prioritizes
-decode rows over prefill rows, so a busy decode population starves prefill
-and TTFT grows with it — adding attention cards adds decode capacity, which
-if anything adds more decode rows competing for the same fixed prefill
-budget. **State this as a limitation orthogonal to the ratio question: at
-realistic (not 128-token) prompt sizes, the prefill budget is the
-bottleneck, and no A:F choice fixes it.** This deserves its own fix
+chunked-prefill cap (`afd-ratio-simulator.md`).
+
+**Isolated the mechanism further, prompted by a question about whether this
+is really prompt length (prefill) or output length (decode) driving it: it's
+prompt length, almost entirely, and it doesn't even need contention.**
+Simulating a single request completely alone (no other arrivals, so no
+decode population to compete with) already misses the 1.5s TTFT bound once
+its prompt crosses **~1,280 tokens at A=8** (binary-searched; 256 × 5 — the
+point where a 5th chunk is needed under the 256-row cap), *at every topology
+tested, A=4 through A=16* — more cards do not help, and if anything make it
+slightly worse (KV-read/overhead scaling with A). Varying only the output
+length (16 to 450 tokens) on the same oversized prompt changes its TTFT not
+at all. So the previous "decode population starves prefill" framing had the
+mechanism backwards in emphasis: **the floor is intrinsic to one request's
+own chunk count**, not primarily a contention effect. Contention does add a
+further ~10-25% on top in a busy hour (checked directly: BurstGPT hour 11's
+~1,500-token-prompt requests measured 1.89-2.34s TTFT under real contention
+against a 1.86s isolated prediction at the same prompt size and topology)
+but is not necessary for the failure — the isolated number alone already
+clears the bound.
+
+This also directly answers a question about the 79% BurstGPT finding above:
+within one failing hour, TTFT-missing requests have a ~7x larger median
+prompt than TTFT-meeting requests in the *same* hour (1,509 vs 208 tokens),
+against only a ~2.3x difference in output length (430 vs 183) — prompt size
+is the dominant correlate, consistent with the isolated-request test above.
+**State this as a limitation orthogonal to the ratio question: at realistic
+(not 128-token) prompt sizes, the prefill chunk count sets a per-request
+latency floor, and no A:F choice fixes it.** This deserves its own fix
 (larger chunk budget, or priority to prefill) before the ratio question is
 even askable at this prompt-size regime; out of scope here.
 
