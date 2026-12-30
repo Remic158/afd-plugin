@@ -367,14 +367,29 @@ not as precise F=2 figures.
   the *efficient ratio*, the simulator's "Correct test" claim above. Two
   issues, both caught in review and corrected here rather than left in:
   (1) 6:1 is seven total cards against 4:1's five, so the raw goodput ratio
-  mixes topology with capacity — per card the bursty advantage is **1.93x**,
-  not the raw ratio; (2) under Poisson, **both topologies attained 1.000 at
-  ~32.4 req/s with TTFT p90 ~0.8s** — neither near saturation — so that arm
-  separates nothing about ratio efficiency either way. A saturating-Poisson
-  ladder (40/55/70/90 req/s, both topologies) is queued as the follow-up
-  that actually tests the ratio claim; this section will be updated once it
-  lands.
+  mixes topology with capacity — per card the bursty advantage is **2.3x**
+  (0.199 vs 0.088 req/s/card), not the raw ratio. (This moved from an
+  earlier 1.93x once the duration fix above was applied: the two real-timed
+  runs have different actual completion spans under severe backlog, 138.1s
+  vs 160.2s, which a shared nominal 300s denominator had hidden.) (2) under
+  Poisson, **both topologies attained 1.000 at ~32.4 req/s with TTFT p90
+  ~0.8s** — neither near saturation — so that arm separates nothing about
+  ratio efficiency either way. A saturating-Poisson ladder (40/55/70/90
+  req/s, both topologies) is queued as the follow-up that actually tests
+  the ratio claim; this section will be updated once it lands.
 
   What stands as measured: **under bursty arrivals at ~35 req/s offered,
-  6:1 delivers 1.93x the per-card goodput of 4:1**, and the
+  6:1 delivers 2.3x the per-card goodput of 4:1**, and the
   throughput-holds/deadlines-don't mechanism above.
+
+  **Request-size effects, not just timing, are now also being tested.**
+  `replay.py --trace` originally took arrival times only; it now accepts
+  per-request sizes too (a JSONL line may carry `prompt_tokens`/
+  `output_tokens`), so the same BurstGPT windows above and an Azure window
+  can be replayed with their *real* sizes attached, not synthetic
+  128/32-token requests. Three size-carrying files are ready
+  (`sized_hw_traces.py`): the same BurstGPT real/Poisson windows as above
+  with their own sizes, and Azure's busiest 2-minute window (955 requests)
+  — the case whose simulated TTFT attainment never reaches 95% at any
+  topology up to 12:1, so the claim most worth putting on hardware. Not yet
+  run.
