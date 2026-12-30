@@ -331,3 +331,50 @@ ranks. It is the sole structural peculiarity anyone has found at A = 3, and it *
 should be faster than the line, not 10 ms slower**. It is recorded here because it cuts against
 the effect being real: if the repeat lands near 212 it explains nothing and needs no explaining,
 and if the repeat lands near 222 it is evidence against the obvious mechanism.
+
+## Outcome: the 3:1 repeat — hit, to 0.2 ms
+
+Registered 212.3 ms and 452 tokens/s per card, band 208–217, prior 70/30 for the slow boot.
+**Measured 212.5 ms and 451.8.** Monotonicity is restored, the first 3:1 boot was slow by
+9.5 ms, 3:1 stops being provisional, and the even-division note explains nothing — exactly as
+registered for this branch. The five-point fit is 4.15 ms per attention card with every residual
+under 1.6 ms, against the 4.17 ms line the prediction came from.
+
+Scoreboard: four registrations, two hits (the latency floor, this one), one near miss (5:1, by
+0.5 ms) and one miss (3:1 first boot, which the repeat showed was the measurement at fault, not
+the prediction).
+
+### The lesson that generalises: a clean cheap cell says nothing about the expensive one
+
+The two 3:1 boots differ by **0.9 ms at 1 in flight and 9.5 ms at 384**. So a boot can be clean
+unloaded and badly slow loaded, and the cheap cell cannot be used as a sanity check on the
+expensive one. Both of tonight's false shapes — the 6:1 "curvature" and the 3:1 non-monotonicity
+— came from one boot per topology.
+
+**Consequence: every loaded cell needs its own repeat.** After the 3:1 repeat the singletons are
+2:1 and 5:1. 5:1 matters more, because it sits at the nominal top of the plateau on a single boot.
+
+## Pre-registered: the 5:1 repeat
+
+**Boot offsets look one-sided rather than symmetric.** The three pairs differ by 1.9, 8.5 and
+9.5 ms, and in each the faster boot lands nearer the five-point line. Taking the fastest boot of
+each A gives the cleanest line of all: **3.30 ms per card with every residual under 1.44 ms**.
+So each topology appears to have a floor, and a boot adds 0 to 9.5 ms of delay on top of it.
+
+Against that line the single 5:1 boot sits **+0.8 ms**, i.e. it already looks like a clean boot.
+So: **the repeat will land between 218 and 222 ms (481 to 491 tokens/s per card), with about
+70% confidence it is within 2 ms of the 219.5 already measured, and it is unlikely to come in
+materially faster.**
+
+- **≥ 225 ms** — 219.5 was the clean boot and this one is slow; take the faster, nothing changes.
+- **≤ 216 ms** — the informative surprise: 219.5 was itself slow, true 5:1 is faster than
+  recorded, its per-card throughput goes above 490, and the top of the plateau is **sharper**
+  than the write-up currently says rather than flatter.
+- **217 to 224 ms** — 5:1 is confirmed as measured and the plateau top stands.
+
+### Which boot belongs in the paper
+
+The treatments give 4.15 ms per card (preferring the repeat at 3:1), 3.67 (mean of each pair)
+or 3.30 (fastest of each). They answer different questions and the paper should say which it is
+asking: **the mean is what a deployment gets**, since a real deployment draws whichever boot it
+draws, and **the fastest is what the hardware can do.** No conclusion here changes between them.

@@ -77,7 +77,8 @@ just `128 x A / (step x (A + 1))` — no fit, no simulator:
 | A:F | step | in flight | tokens/s per card | vs best |
 |---|---|---|---|---|
 | 2:1 | 0.2091 s | 256 | 408.1 | −17.4% |
-| 3:1 | 0.2220 s | 384 | 432.4 | −12.5% |
+| 3:1, first boot | 0.2220 s | 384 | 432.4 | −11.0% |
+| 3:1, repeat | 0.2125 s | 384 | 451.8 | −7.0% |
 | 4:1 | 0.2140 s | 512 | 478.5 | −3.1% |
 | 4:1, repeat | 0.2159 s | 512 | 474.3 | −4.0% |
 | 5:1 | 0.2195 s | 640 | 486.0 | −1.6% |
@@ -88,11 +89,22 @@ Means by A: **408.1 / 432.4 / 476.4 / 486.0 / 484.9 tokens/s per card.** So ther
 rise from 2:1 to 4:1 of 17%, then **4:1, 5:1 and 6:1 flat within the boot spread**, and the
 plateau's near edge is bracketed between 3:1 and 4:1 rather than extrapolated.
 
-Two cautions on reading that. **Boot noise is not uniform across topologies**: the 4:1 pair
-differs by 0.9% and the 6:1 pair by 3.8%, so quote the 6:1 mean of 484.9 rather than either
-boot. And **3:1 is the only cell without a repeat and it breaks monotonicity** — its step is
-above both 4:1 and 5:1 with fewer cards and fewer rows, sitting 9.7 ms above the line the other
-four A values fit to within 1.6 ms. Treat the 3:1 figure as provisional; see `PREDICTIONS.md`. The two 6:1 boots differ by 3.7%, which is the ~5% same-topology spread already
+With the 3:1 repeat in, per-card throughput is a clean monotone rise that flattens:
+**408.1 / 451.8 / 476.4 / 486.0 / 484.7** at A = 2 to 6, i.e. +10.7%, +5.5%, +2.0%, −0.3%
+between neighbours. The five-point fit is **4.15 ms per attention card with every residual
+under 1.6 ms.**
+
+On the 1.5%-of-peak criterion used throughout this file, **the plateau is 4:1 to 6:1 and the
+near edge lies between 3:1 and 4:1**: 3:1 is 7.0% below the peak and 4:1 is 2.0% below. (It is
+not between 2:1 and 3:1 — that reading uses a looser tolerance than the rest of the table.)
+Taking the mean of both 3:1 boots instead of the repeat puts 3:1 at 441.9, 9.1% below, which
+moves nothing.
+
+**Boot noise is not uniform and it is not symmetric.** The pairs differ by 1.9, 8.5 and 9.5 ms,
+and in each the faster boot lands nearer the line, so each topology appears to have a floor that
+a boot adds delay to. Quote the 6:1 mean of 484.7 rather than either boot. And note what the 3:1
+pair proves: the two boots differ by **0.9 ms at 1 in flight and 9.5 ms at 384**, so a cheap
+unloaded cell carries no information about the loaded offset and cannot be used to vet it. The two 6:1 boots differ by 3.7%, which is the ~5% same-topology spread already
 on record, so no interior maximum is resolvable anywhere in that range. The plateau's near
 edge is measured, not modelled, and it lies between 2:1 and 4:1; the widest ratio the hardware
 can form sits on the plateau. **The model is only needed past 6:1**, which is where no
