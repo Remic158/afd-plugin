@@ -191,6 +191,40 @@ latency floor, and no A:F choice fixes it.** This deserves its own fix
 (larger chunk budget, or priority to prefill) before the ratio question is
 even askable at this prompt-size regime; out of scope here.
 
+**Confirmed on hardware, 2026-12-30: this mechanism is real, not a
+simulator artifact.** Azure's busiest 2-minute window (955 requests, real
+sizes — median prompt 438, median output 91) replayed on the box at 4:1,
+same 1.5s TTFT bound:
+
+| | offered | served (throughput) | TTFT p50/p90 | TPOT p50 | attainment |
+|---|---|---|---|---|---|
+| Azure real sizes | 7.98 req/s | 3.11 req/s (took 307.6s to drain 119.7s of arrivals) | 40.3 / 84.0 s | 0.214 s | 0.014 |
+| 128/32 tokens, same topology | 32.4 req/s | 32.4 req/s | — | — | 1.000 |
+
+Request throughput falls **10.4x** against the same topology at 128/32
+tokens. TPOT is identical to every 128-token run on this box (0.214s) — so
+none of that is slower per-token service, it's all queueing, exactly as the
+isolated-request test above predicts. (0 requests refused, client lag
+within the harness bar, so this is a server-side effect, not a measurement
+artifact.)
+
+**The 256-row cap now has an exact provenance, and it's better than
+"tuning choice": it's a hard operator precondition.** Booting at
+`max_num_batched_tokens=2048` dies at the first MC2 dispatch with
+`Invalid_Argument(EZ0024): Parameter bs (batch size) of
+MoeDistributeDispatchV2 has incorrect value 2048. It should be [1, 256]`
+— a hard argument range in CANN's dispatch operator itself, not an HBM
+limit (the box-owning thread predicted HBM and was wrong) and not
+something a launch flag can raise. Separately, at budget 256 with output
+fixed, prompts of 128/512/1024 tokens at one in flight serve at a flat step
+time (0.1978/0.1993/0.1994s) with throughput down only ~11% — prompt
+length costs TTFT through chunk count alone and leaves decode untouched,
+matching the simulator's split independently.
+
+Caveats on both of the above: one topology (4:1), one window, one boot —
+and the 2048-budget arm cannot be run at all on this operator, so it isn't
+a comparison, only a confirmation that the failure mode is real.
+
 The BurstGPT busiest hour (9.25 req/s, prompt/output sizes close to the
 128-token benchmark) does not have this problem: attainment climbs smoothly
 with A (never quite reaching 95% by A=12, i.e. a 13-card deployment, since
