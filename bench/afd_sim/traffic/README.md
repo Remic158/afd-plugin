@@ -46,12 +46,24 @@ way `ratio.py` scores Poisson ones, using `analyze.meets_slo`.
   far above the 128 used in every hardware benchmark in this project), TTFT
   attainment never reaches 95% at any topology up to 12:1 -- chunked
   prefill against the 256-row dispatch cap is the bottleneck, not the ratio.
-- `burstiness_control.py`: holding rate and request-size sample fixed and
-  varying only arrival-time shape, the per-card-optimal topology barely
-  moves (A=7-8 throughout), but the smallest deployment reaching 95%
-  attainment goes from A=8 (Poisson) to beyond A=12 (the trace's own,
-  heavier-tailed timing). Burstiness mostly changes how big the pool must
-  be, not which split is most efficient once it is that big.
-- A=7 and above are model extrapolation: the box cannot form an 8-rank
+  Repeated at native BurstGPT request sizes across all 1,463 full hours:
+  79% never reach 95% either -- the same cap, not a one-trace artifact.
+- `burstiness_control.py`: **its "per-card-optimal topology barely moves"
+  reading is retracted.** It replays one window's *fixed* arrival count
+  across topologies, which conflates "how big the pool must be for this
+  window's own demand" with the ratio question once that demand saturates.
+  Kept for the method lesson, not for the result.
+- `saturated_shape_sweep.py` (the fix): binary-searches each topology's own
+  sustained rate at 95% attainment, per arrival shape (Poisson/clustered/
+  real timing) -- the same method `ratio.py` uses for Poisson, applied to
+  the other two. Finding: **burstier shapes genuinely push the per-card
+  efficient ratio wider**, holding the same request-size sample. Poisson
+  reproduces `RATIO.md`'s plateau (peaks near A=5, flat after); clustered
+  and real BurstGPT timing show no plateau within A=12 -- their efficient
+  ratio sits at or past the widest this box can form.
+- The hourly pool-size-over-time run (fixed 128/32 tokens, native BurstGPT
+  timing, all 1,463 hours) shows the needed pool tracking real rate spikes
+  directly -- mostly 1 card, up to 3 at the busiest hours.
+- A=7 and above is model extrapolation: the box cannot form an 8-rank
   group (see `../afd-ratio-simulator.md` / `../RATIO.md`), so every number
   at A>=7 should be read as the model's extrapolation, not a testbed point.

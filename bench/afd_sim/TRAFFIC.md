@@ -10,19 +10,39 @@ deployment size? Uses the same calibrated step-cost model as `RATIO.md`, but
 replays two real public traces instead of Poisson arrivals. Code:
 `afd_sim/traffic/` (`README.md` there has the commands).
 
+**This write-up contains two retractions** (an Azure/BurstGPT rate-number
+inconsistency, and a confounded reading of the burstiness result) made while
+answering a reviewer-style check from the project coordinator; both are kept
+in place with what replaced them, per this project's standing practice.
+
 ## The answer
 
-**Real traffic varies far more than the optimal ratio does.** Two public
-traces show offered rate swinging 2x within an hour and >40x minute-to-minute
-across two months. Replayed through the simulator, the per-card-optimal
-topology barely moves with that traffic (A=7-8 throughout, matching the
-hardware-measured plateau in `RATIO.md`) — what moves a lot is the **total
-pool size** needed to hold a fixed SLO target, which responds to both the
-offered rate and, independently, to how bursty the arrivals are at a fixed
-rate. A separate finding, equally load-bearing for the paper: at real
-(non-128-token) prompt sizes, the 256-row prefill-dispatch cap blocks the
-TTFT target at every ratio tested, which is an orthogonal limitation, not a
-ratio question.
+**Both halves of the question are true, and real traffic is the reason.**
+Two public traces show offered rate swinging ~2x within an hour (Azure),
+~44x minute-to-minute within active periods, and ~336x hour-to-hour across
+two months (BurstGPT; two different timescales, not two measurements of the
+same thing — see below). Replaying that traffic through the simulator shows:
+
+1. **The total pool size needed to hold a fixed SLO target tracks real
+   offered rate closely**, and real rate swings by multiples (above).
+2. **Which A:F split uses that pool efficiently also depends on how bursty
+   the arrivals are, holding rate fixed.** A smooth, Poisson-like workload
+   wants the plateau already measured on the box (roughly 5:1-7:1). A
+   clustered or real-trace-bursty workload, at the *same* average rate,
+   shows no plateau within the widest ratio this testbed can form — its
+   efficient split is wider still, and keeps widening.
+
+Numbers below are **attention-card counts (F=1 fixed)**, not total cards:
+add 1 for the FFN card (e.g. "A=8" is a 9-card deployment). A separate,
+equally load-bearing finding for the paper: at real (non-128-token) prompt
+sizes, the 256-row prefill-dispatch cap blocks the TTFT target at every
+ratio tested on Azure, **and at native BurstGPT request sizes across the
+whole 61-day trace, not just Azure's one hour** — an orthogonal limitation,
+not a ratio question (own section below). **This pass only ever ran F=1**;
+a cautious F=2 extension (below, on an assumed, not fitted, FFN-pool cost)
+finds no load condition under which F=2 wins — the FFN-resize motivation is
+a capacity argument (a single Qwen3 FFN card is already ~98% full), not a
+traffic-pattern one, and the two should not be conflated.
 
 **Everything here is simulator output on a recalibrated model, not a new
 hardware measurement.** A=7 and up is extrapolation (the box cannot form an
@@ -59,22 +79,68 @@ sweep files already mirrored at `harness/runs/`.
 
 ## Real traffic varies a lot — two public traces, not invented load
 
+Peak:trough below is always **the 90th-percentile bin rate over the
+10th-percentile bin rate among active bins** (so one empty or
+partial bin can't dominate it); the full min:max range is given alongside
+since it answers a different question (how low does it ever go) and the two
+should not be read as disagreeing.
+
 - **Azure LLM Inference Trace 2023** (`Azure/AzurePublicDataset`, the
   Splitwise ISCA'24 paper's conv trace): one hour, 19,366 requests, real
-  customer prompt/output sizes. 2-minute bins: rate 0.3-8.0 req/s, **peak
-  2x trough within the hour**, inter-arrival CV ~1.0-1.3 (near-Poisson
-  shape). Prompt tokens: median 1,020, mean 1,155 — far above the 128 used
-  in every hardware benchmark in this project.
+  customer prompt/output sizes. 2-minute bins (29 full bins; the trailing
+  21.7s partial bin is dropped, not averaged in as if it were a full window):
+  rate 3.8-8.0 req/s, **peak:trough 1.94x**, full min:max 2.09x — i.e. **~2x
+  within one hour**, both measures agreeing once the partial bin is handled
+  correctly. Inter-arrival CV ~1.0-1.3 (near-Poisson shape). Prompt tokens:
+  median 1,020, mean 1,155 — far above the 128 used in every hardware
+  benchmark in this project.
 - **BurstGPT_1** (`HPMLL/BurstGPT`, KDD'25): 61 consecutive days,
   1,429,737 requests (ChatGPT + GPT-4 production mix), real session
-  timestamps. Hourly rate: mean 0.27 req/s, max 9.25 req/s, **>300x
-  peak:trough across the trace**, and even restricted to active hours
-  (>=80 requests), inter-arrival CV ranges 0.02 to 20 — some hours are
-  near-deterministic, others are extreme clusters separated by long
-  silences, at the same mean rate.
+  timestamps. Two different timescales, each reported once:
+  **hour-to-hour across the full 61 days, peak:trough 336x** (hourly bins,
+  trough = 10th-percentile among the 972 hours with >=80 requests); **and,
+  separately, minute-to-minute within active periods, peak:trough 44x**
+  (1-minute bins). These are not two estimates of the same quantity — the
+  hourly figure is dominated by the trace's quiet overnight stretches, the
+  minute figure by burst structure inside active hours — so neither
+  supersedes the other. Inter-arrival CV among active hours (>=80 requests)
+  ranges 0.02 to 20: some hours are near-deterministic, others are extreme
+  clusters separated by long silences, at the same mean rate.
 
 Figure: `../../figures/traffic-shift/fig-rate-over-time.{pdf,png}`
 (`data/azure_rate.csv`, `data/burstgpt_rate.csv`).
+
+## The figure this motivation needs most: required pool size over time
+
+Everything so far replays hand-picked windows. The more direct evidence is
+the needed pool size across the *whole* trace, at its own native timing, no
+rate scaling: for every one of BurstGPT's 1,463 full hours, the smallest
+attention-card count (F=1) that reaches 95% attainment, found by binary
+search (`afd_sim/traffic/real_window_sweep.py`'s per-window scoring, swept
+hour by hour — script not yet split out, see the commit for the loop).
+
+**First pass, real request sizes: 1,152 of 1,463 hours (79%) never reach
+95% attainment at any topology up to 16 cards.** This is not a capacity
+story — **repeating it with fixed 128/32-token requests (removing only the
+request-size variable) drops that to 36 of 1,463 (2.5%)**, and those 36 are
+exactly the hours with zero traffic. So the dominant effect in the
+real-size run is the same 256-row prefill-dispatch cap already found on
+Azure, now shown to apply across two months of real production traffic too,
+not one cherry-picked hour — **state this as the paper's headline
+limitation, stronger than the Azure finding alone: at real request sizes,
+most hours of a real production trace cannot meet a 1.5 s TTFT bound at any
+A:F ratio, and no amount of resizing fixes it.**
+
+With that confound removed (fixed 128/32 tokens, native BurstGPT timing),
+the pool-size story is clean: minimum pool is 1 attention card for 1,327 of
+1,463 hours, 2 cards for 98 hours, 3 cards for 2 hours — small numbers
+because BurstGPT's absolute scale (mean 0.27 req/s) sits well inside what
+one card on this hardware serves, but **the required size visibly tracks
+the rate spikes** (figure below): every multi-card hour lines up with a
+visible spike in part (a). Figure:
+`../../figures/traffic-shift/fig-pool-size-over-time.{pdf,png}`
+(`data/burstgpt_pool_size_over_time_fixedtok.csv`; the real-size run is
+`data/burstgpt_pool_size_over_time.csv`, kept for the limitation above).
 
 ## Replaying real windows: a bottleneck the ratio can't fix
 
@@ -99,11 +165,15 @@ even askable at this prompt-size regime; out of scope here.
 
 The BurstGPT busiest hour (9.25 req/s, prompt/output sizes close to the
 128-token benchmark) does not have this problem: attainment climbs smoothly
-with A (never quite reaching 95% by A=12, since this hour's own real timing
-is itself heavy-tailed — see next section) and **per-card goodput peaks at
-A=3-4** (1.494/1.492 req/s/card, a tie within noise), reproducing the
-hardware-measured plateau independently, from a real trace rather than a
-synthetic sweep.
+with A (never quite reaching 95% by A=12, i.e. a 13-card deployment, since
+this hour's own real timing is itself heavy-tailed — see below) and
+per-card goodput peaks at a 3:1-4:1 ratio (A=3 or 4, 1.494/1.492 req/s/card,
+a tie within noise). **Read this one with the same caveat the next section
+works out in full**: this replays the hour's one fixed, finite demand across
+topologies, which is a different (related, but not the same) quantity from
+"the ratio that is most efficient once a deployment is sized to its own
+best sustainable rate" — the latter is what the "Correct test" below finds,
+and it is the one to cite for the per-card-optimal ratio question.
 
 ## Isolating burstiness from rate and request size
 
@@ -116,64 +186,161 @@ vs 136), a confound from BurstGPT's model mix shifting over time, not a
 burstiness effect. (Method note consistent with this project's standing
 practice: check a surprising result before explaining it.)
 
-**Controlled replacement** (`afd_sim/traffic/burstiness_control.py`): take
-one real window's (prompt, output) token pairs as a fixed multiset, and
-replay them under three arrival-time processes at the *same* mean rate
-(~30 req/s, picked to sit inside the measured sustainable-rate range so
-topologies actually differentiate):
+**First controlled pass, also retracted as a measure of the per-card-optimal
+ratio** (kept in the repo, `burstiness_control.py`, as the method-lesson it
+became): take one real window's (prompt, output) token pairs as a fixed
+multiset, replay them under three arrival-time processes (Poisson CV=1.0,
+a clustered on/off process CV=5.5, the window's own real BurstGPT timing
+CV=20.1) at the trace's own fixed finite demand (~4,500 arrivals, ~30 req/s
+nominal), and read off where per-card goodput peaks. The first write-up read
+this as "the per-card optimum barely moves (A=7-8 in all three)". **That
+reading doesn't survive a second, independent window**: repeating the same
+procedure on a different real hour gives per-card-optimal A = 3 (Poisson),
+5 (clustered), 10 (real timing) — the optimum moves *a lot* there. The
+reason is structural, not a fluke: replaying one window's *fixed* arrival
+count against varying A conflates two different questions. Once a topology
+is big enough to absorb that window's fixed demand, attainment saturates
+and adding more cards only dilutes the per-card ratio — so "per-card-optimal
+A" in this design mostly just tracks "the smallest A that happens to meet
+this window's fixed demand", which is a restatement of pool sizing, not an
+independent check on the ratio. `RATIO.md`'s plateau was never found this
+way; it comes from *maximizing* offered rate per topology (`ratio.py`'s
+`sustainable()`), not from replaying one fixed sample of demand across
+topologies.
 
-1. **Poisson** (CV=1.0) — the textbook baseline.
-2. **Clustered** (CV=5.5) — an on/off process, tight bursts separated by
-   idle gaps, same long-run rate.
-3. **Real BurstGPT timing** (CV=20.1) — the window's own actual timestamps,
-   time-compressed to the target rate, shape untouched.
+**Correct test** (`afd_sim/traffic/saturated_shape_sweep.py` — to add
+alongside `burstiness_control.py`): binary-search, per topology, the highest
+rate that *that* topology sustains at 95% attainment under a given arrival
+**shape** (uniformly time-rescaling a shape's template preserves its CV, so
+this changes only the rate, not the burstiness), the same method `ratio.py`
+uses for Poisson, applied here to the real and clustered shapes too. This
+cleanly separates "how much capacity one window happened to need" from "does
+arrival shape move where per-card efficiency peaks" — and it gives a real,
+not confounded, answer:
 
-| condition | min A for 95% attainment | per-card-optimal A |
+| shape (same window's tokens, CV at its base rate) | per-card goodput peak | shape of the curve past the peak |
 |---|---|---|
-| Poisson | 8 | 7 |
-| Clustered | 10 | 8 |
-| Real BurstGPT timing | **not reached by A=12** | 8 |
+| Poisson (CV≈1.0) | **A=5** (3.39 tok/s/card) | flat ±3% out to A=12 — matches `RATIO.md`'s plateau |
+| Clustered (CV≈5.5) | **not reached by A=12** (still rising: 2.89 at A=12) | monotone rising throughout the tested range |
+| Real BurstGPT timing (CV≈20) | **not reached by A=12** (still rising: 1.19 at A=12) | monotone rising, and the per-card level is ~3x below Poisson's at every A |
 
-**The per-card-optimal topology is the same, within one card, across all
-three (A=7-8) — matching `RATIO.md`'s hardware-measured plateau (4:1-6:1,
-extrapolated higher here) almost exactly.** What moves is how big the pool
-has to be before it gets anywhere near that optimum: Poisson needs A=8 to
-clear the bar, the clustered process needs A=10, and the real trace's own
-burst shape still hasn't cleared it at A=12 (16.5% attainment there, up
-from 0.2% at A=1). Figure:
-`../../figures/traffic-shift/fig-burstiness-vs-ratio.{pdf,png}`
-(`data/burstiness_sweep.csv`).
+**Burstier arrival shapes genuinely push the per-card-efficient ratio wider,
+holding the same request-size sample and testing each topology at its own
+best sustainable rate.** Poisson reproduces `RATIO.md`'s plateau almost
+exactly (peak near A=5, flat afterward). The clustered and real-timed shapes
+show no plateau at all within the tested range — per-card goodput is still
+climbing at A=12 (13 cards), so their efficient ratio sits *at or past* the
+widest point tested here, not at the ~5:1-7:1 already measured on the box.
+This matches, and is a direct real-trace confirmation of, the regime split
+already on record in `afd-ratio-simulator.md` (saturated/closed-loop
+per-card cost ~5.4 ms → plateau 4:1-7:1; bursty/open-loop ~2.5 ms → plateau
+6:1-12:1 or past the hardware's edge) — arrival burstiness is one concrete,
+real-world reason a deployment sits in one regime or the other, not just an
+abstract benchmarking distinction. Figure:
+`../../figures/traffic-shift/fig-burstiness-vs-ratio.{pdf,png}` (the
+sustained-rate methodology; `data/shape_sweep.csv`. `data/burstiness_sweep.csv`,
+from the retracted fixed-demand pass, is kept for the method-lesson note
+above, not for this figure).
 
-**So the honest reframing of the paper's resizing motivation: it is
-predominantly the total pool size that needs to track traffic — both its
-rate and its burstiness — while the shape of an efficient pool (the A:F
-split, which is F=1 on this hardware) stays close to the plateau already
-measured in `RATIO.md`, almost regardless of what the traffic is doing.**
-That still motivates elastic resizing strongly (the required size swings by
-multiples), it just locates the mechanism differently than "best ratio
-moves with traffic": it argues for **growing and shrinking a pool whose
-split stays roughly fixed near its plateau**, not for re-splitting an
-A:F ratio hour to hour.
+**So the paper's resizing motivation has two distinct, both-true parts.**
+(1) The amount of capacity needed tracks real offered rate, which swings by
+multiples (previous section). (2) **The *ratio* that uses that capacity
+efficiently also depends on how bursty the traffic is** — a smooth, roughly
+Poisson workload wants roughly the already-measured 5:1-7:1 plateau, while a
+clustered, real-world-bursty workload wants a wider ratio than the testbed
+can even form, and keeps wanting more attention per FFN card the wider you
+go, at least out to 12:1. That is closer to the paper's original hypothesis
+than the single-window result first reported here, and it should replace
+it: **real traffic moves both how big the pool needs to be and which split
+uses it efficiently, and the two retractions above are part of the honest
+record of getting to that answer, not noise to hide.**
+
+## A cautious F=2 pass: does real traffic ever favor more FFN cards?
+
+Everything above fixed F=1, because `RATIO.md` already established F=1 wins
+at every topology this hardware can run. That leaves a real gap: the
+paper's main empirical result is the FFN *shrink* window, so the write-up
+needs to say whether real traffic ever gives a reason to run F=2, or whether
+FFN-pool resizing is motivated by something else entirely.
+
+There is no post-fix F=2 sweep to fit from, so this is explicitly an
+**assumed**, not fitted, extension: `ffn_pool_s` is set to the one directly
+measured, paired number already on record (0.278 s at 2A2F vs 0.208 s at
+2A1F, same boot, in `c1-ffn.log` — a 70 ms fixed cost every step pays once
+F>1), and `ffn_pool_row_s`/`ffn_card_s`/`ffn_shard_s` are assumed at their
+already-established bounds (negligible / unseparable from `step_fixed_s`).
+This carries over the attention-side recalibration (`attn_card_s` = 3.67 ms)
+unchanged, since the connector bug that recalibration fixes was
+attention-rank-specific and orthogonal to the FFN-side all-gather cost.
+
+Comparing F=1 against F=2 at **matched total card counts**, on the BurstGPT
+busiest-hour window (the real-trace condition most likely to favor more FFN
+cards, since it is the highest-rate window tested):
+
+| total cards | split | attainment | goodput (req/s) | goodput/card |
+|---|---|---|---|---|
+| 6 | 5:1 | 0.856 | 7.92 | 1.320 |
+| 6 | 4:2 | 0.650 | 6.02 | 1.003 |
+| 8 | 7:1 | 0.892 | 8.25 | 1.032 |
+| 8 | 6:2 | 0.811 | 7.50 | 0.938 |
+| 10 | 9:1 | 0.907 | 8.39 | 0.839 |
+| 10 | 8:2 | 0.855 | 7.91 | 0.791 |
+| 12 | 11:1 | 0.915 | 8.46 | 0.705 |
+| 12 | 10:2 | 0.877 | 8.11 | 0.676 |
+
+**F=1 wins at every total card count tested, by a growing margin at smaller
+deployments.** This isn't a traffic finding — it falls straight out of the
+model structure: `ffn_pool_s` is a fixed 70 ms added to *every* step once
+F>1, independent of load, so nothing about the arrival process (rate,
+burstiness, real vs synthetic) can ever make F=2 cheaper per step than F=1
+on this hardware. **No real-trace replay can show traffic ever favoring more
+FFN cards here, because the model has no load-dependent path to that
+outcome; it can only confirm or fail to confirm F=1's existing margin.**
+
+**So the FFN-resize motivation and the traffic-variability motivation are
+different claims and the paper should not conflate them.** The reason to
+ever run F=2 on this hardware is **model memory capacity** — a single
+Qwen3-30B-A3B FFN card is already ~98% full (`afd-elastic-measured-on-910b2.md`)
+— not throughput or traffic shape. The FFN *shrink* motivation (measured at
+46% of requests refused, the worst resize direction in `c1-loaded-measurements.md`)
+is therefore best read as "a deployment may be forced into F=2 by model
+size, and shrinking back out of it is expensive," which stands on its own
+and does not need a traffic-pattern argument to motivate it. This section's
+numbers are **assumed-parameter output, not a fit** — treat them as
+indicative of the mechanism (a fixed per-step tax with no load dependence),
+not as precise F=2 figures.
 
 ## What would strengthen this, and what's out of scope here
 
-- **One seed, one window.** The Poisson/clustered conditions use a single
-  realization and the real-trace condition is one real hour. `RATIO.md`'s
-  own lesson — a single arrival realization moves per-card goodput by about
-  1%, the same size as neighbouring-ratio gaps — applies here too; treat the
-  "A=7-8 in all three" finding as a first pass, not a settled number, until
-  repeated with more seeds and at least one more real window.
+- **One seed, one window, for the shape-sweep result.** The "Correct test"
+  table (Poisson/clustered/real shapes) uses one real window's token sample
+  and one seed each for Poisson and clustered. `RATIO.md`'s own lesson — a
+  single arrival realization moves per-card goodput by about 1% — applies
+  here too, and the shape effect found (3x) is much larger than that noise
+  floor, so the *direction* (burstier needs wider) is solid, but repeat with
+  more seeds and windows before quoting an exact crossover ratio.
 - **A>=7 is extrapolation.** The box cannot form an 8-rank group (see
   `afd-ratio-simulator.md`), so none of this has a hardware point past 6:1.
-  The *qualitative* claim (ratio stable, size moves) does not depend on
-  exactly which number the optimum lands on; the specific numbers do.
-- **The prefill-cap limitation (Azure windows) is a different problem from
-  the ratio question** and is flagged, not solved, here.
+  That now matters more than it did in the first draft: the clustered and
+  real-timed shapes show their efficient ratio sitting *at or past* 12:1,
+  i.e. entirely in extrapolated territory — this write-up cannot say where
+  their plateau actually is, only that it is wider than what the box can
+  form.
+- **The prefill-cap limitation is a different problem from the ratio
+  question**, and is now the stronger of the two headline limitations (it
+  blocks 79% of a real two-month trace at real request sizes, not just one
+  Azure hour) — flagged, not solved, here.
+- **The confounded first pass (`burstiness_control.py`) is retracted but
+  kept in the repo and in this file**, because the mechanism by which a
+  fixed-demand replay mimics a ratio finding is itself a reusable lesson
+  for reading any future real-trace replay against a fixed window.
 - **replay.py already supports exactly the confirmation this needs**: it
   takes `--trace FILE` (one arrival time per line), overriding Poisson, with
   no code changes required. Two trace files are ready for the box queue
-  (same ~4,516 arrivals, same ~30 req/s target rate, one real-BurstGPT-timed
-  and one Poisson-timed, at `/mnt/project-files/harness/afd_sim/traffic/`):
+  (same 4,516 arrivals, same rate to within 0.5% — an earlier mismatch of
+  14.5% was caught by the box-owning thread and fixed before any box time
+  was spent — one real-BurstGPT-timed and one Poisson-timed, at
+  `/mnt/project-files/harness/afd_sim/traffic/`):
 
   ```bash
   # at A=4 and A=6 (the widest the box runs), for each of the two trace files:
