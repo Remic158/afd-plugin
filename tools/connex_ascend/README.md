@@ -393,6 +393,20 @@ wasted window. It still pins the call-site constraint: **the shed cannot happen 
 `release_role`**, because the half being shed is what the newcomer needs; it has
 to happen after the newcomer is in the group.
 
+**The baseline these are measured against, with error bars.** Three
+shrink/grow cycles on one 2:2 boot, warm cache, replace-all path: shrink
+**72.1 s mean** (70.5, 75.4, 70.5 -- 6.8% spread) and grow **88.3 s mean**
+(92.7, 87.1, 85.2 -- 8.5%). Quote the means, not a single window: any one figure
+carries about +-4% before anything in the deployment changes. The grow's three
+points **decrease monotonically**, which is a trend rather than scatter -- most
+likely the page cache still warming across cycles -- so 85.2 s is not a warm
+floor and should not be quoted as one.
+
+Against that range, the kept-actor arms (grow 93.8 s, shrink 74.6 s) sit inside
+it or at its top. So the model-parallel reset **buys reachability and no time**,
+which is what the executor teardown predicts and is now a measurement rather than
+a prediction.
+
 **The honest ceiling, which a reviewer will find if we do not state it.** That
 93.8 s grow breaks down from its own timestamps as roughly 8 s of drain, pause and
 release; **7.9 s of Ray actor spawn**; **23.9 s of Python, torch and vLLM import**
@@ -425,8 +439,12 @@ plainly because a reviewer will do this arithmetic: 17% on its own looks thin, a
 the same work as the prerequisite for 45% does not.
 
 Either way ConneX removes the largest term and then stops being the bottleneck:
-after it lands the dominant cost is process creation, which no transport can touch
-and which wants warm standby actors instead. The **shrink** has no such ceiling,
+after it lands the dominant cost is process creation and interpreter warm-up,
+which no transport can touch. Warm standby actors are the answer to the first
+term but only part of the second: `FFNActor.__init__` runs at handle creation, so
+a standby pays the 7.9 s spawn early, but the heavy imports are method-local to
+`initialize_role` and do not happen until it is called. A standby therefore needs
+an explicit pre-import to reach the 23.9 s. The **shrink** has no such ceiling,
 because no new process is created at all, and it is also the direction the
 published C1 row already measures -- so it is where a before-and-after lands on
 numbers a reviewer can check. Two directions, two numbers, and the shrink is the
