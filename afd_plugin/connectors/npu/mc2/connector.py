@@ -274,14 +274,73 @@ class MC2AFDConnector(CAMP2pAFDConnector):
         # ``global_bs`` is the operator's capacity hint: the largest row count
         # a single rank may contribute, times the group size. The scheduler
         # budget is the only bound known before the first forward.
+        #
+        # Size it for the LARGEST topology this deployment may reach, not the
+        # one it has now. Sizing it for the current pool makes an attention
+        # grow under graph capture fail on the *surviving FFN rank*: at 2A1F
+        # with a 256-token budget global_bs is 768, a grow to 4A1F asks for
+        # 1280, and HCCL cannot enlarge an MC2 communication resource that is
+        # already allocated on a card the FFN rank has nearly filled --
+        # observed as ``Failed to invoke the HcclAllocComResourceByTiling
+        # function of the hccl module, ret = 4`` inside
+        # ``aclnnMoeDistributeDispatchV2``, two minutes into the grow and after
+        # the rendezvous had already succeeded. Under static rows the FFN side
+        # holds the whole dispatch buffer, so its size tracks the pool.
+        #
+        # ``--elastic-ep-max-dp-size`` is exactly the declaration needed: the
+        # resize path already refuses to scale attention past it, so a buffer
+        # sized for it is never too small. The FFN side has no equivalent
+        # declaration upstream, so ``VLLM_AFD_MAX_FFN_SIZE`` supplies one;
+        # without it an FFN grow still has to enlarge the buffer.
+        #
+        # The cost is paid up front and is real: a deployment running below its
+        # declared maximum carries the maximum's buffer, and under static rows
+        # it pays that padding in FFN compute every step.
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
-        self.mc2_global_bs = max(1, int(max_tokens)) * self.afd_world_size
+        capacity_world = self.planned_capacity_world()
+        self.mc2_global_bs = max(1, int(max_tokens)) * capacity_world
         logger.warning(
-            "MC2 connector ready: afd_world_size=%d global_bs=%d static_rows=%s",
+            "MC2 connector ready: afd_world_size=%d capacity_world=%d "
+            "global_bs=%d static_rows=%s",
             self.afd_world_size,
+            capacity_world,
             self.mc2_global_bs,
             self.static_rows,
         )
+        if capacity_world > self.afd_world_size:
+            logger.warning(
+                "MC2 connector: buffer sized for a %d-rank pool while serving "
+                "%d, so a grow to the declared maximum needs no reallocation; "
+                "the padding is paid now instead",
+                capacity_world,
+                self.afd_world_size,
+            )
+
+    def planned_capacity_world(self) -> int:
+        """Rank count the MC2 buffers must be sized for, not the current one.
+
+        The declared maximum, because a buffer sized for today's pool cannot be
+        enlarged on the surviving FFN rank when the pool grows. Attention's
+        maximum is ``--elastic-ep-max-dp-size``, which the resize path already
+        enforces as a ceiling; FFN has no upstream equivalent, so
+        ``VLLM_AFD_MAX_FFN_SIZE`` declares one. Never smaller than the pool in
+        front of it, so a missing or nonsensical declaration cannot shrink the
+        buffer below what this topology already needs.
+        """
+        declared_attn = getattr(
+            self.vllm_config.parallel_config, "elastic_ep_max_dp_size", None
+        )
+        try:
+            planned_attn = max(self.attn_size, int(declared_attn or 0))
+        except (TypeError, ValueError):
+            planned_attn = self.attn_size
+        try:
+            planned_ffn = max(
+                self.ffn_size, int(os.environ.get("VLLM_AFD_MAX_FFN_SIZE") or 0)
+            )
+        except (TypeError, ValueError):
+            planned_ffn = self.ffn_size
+        return planned_attn + planned_ffn
 
     def close(self) -> None:
         self._stage_states.clear()
