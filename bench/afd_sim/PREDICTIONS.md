@@ -148,6 +148,30 @@ lone request in the sweep it would be 0.356 s, and 0.27 s matches here. The spre
 `p90 − p50` is not affected by it — the overhead shifts both equally — so the
 queueing behaviour is matched out of sample while the offset is not.
 
+### Decided: goodput leads (Remi, 2026-12-30)
+
+Goodput is the headline metric; attainment stays as a secondary number at a bound clear of
+p90, and the 1.0 s bound is not used. Applying that to C1, with TPOT bound 0.4 s throughout:
+
+| | offered | served | refused | served req/s | goodput req/s @1.5 s | @1.0 s | TTFT p90 |
+|---|---|---|---|---|---|---|---|
+| **0.4 req/s** control | 186 | 186 | 0 | 0.449 | 0.449 | 0.449 | 0.787 s |
+| attention 2→4→2 | 186 | 145 | 41 | 0.350 | 0.350 | 0.350 | 0.800 s |
+| FFN 2→1→2 | 204 | 110 | 94 | 0.231 | 0.231 | 0.231 | 0.802 s |
+| **8 req/s** control | 3,920 | 3,920 | 0 | 8.171 | 8.156 | 6.976 | 1.046 s |
+| attention 2→4→2 | 3,920 | 3,071 | 849 | 6.401 | 6.386 | 5.815 | 0.990 s |
+| FFN 2→1→2 | 3,920 | 2,577 | 1,343 | 5.371 | 5.355 | 4.879 | 0.989 s |
+
+**At a bound clear of p90, goodput and served rate are the same to within 0.2%** — 8.156
+against 8.171 for the control. So the resize cost shows up entirely as refusals and not at all
+as latency degradation, which is C1's "outage, not a slowdown" finding stated in the metric
+rather than argued alongside it. One attention cycle costs 22% of goodput at both load levels;
+one FFN cycle costs 49% at 0.4 req/s and 34% at 8 req/s.
+
+**What the old bound was doing**: at 1.0 s the control's own goodput drops from 8.156 to 6.976,
+so the bound alone discards 14% of a deployment that refused nothing. Every arm paid that, which
+is why the comparison was sound but the levels were not quotable.
+
 ### Why attainment at a 1.0 s TTFT bound should not be reported
 
 The deployment's own p90 is 1.047 s, so the bound cuts through the distribution
