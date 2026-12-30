@@ -454,3 +454,108 @@ def test_prespawn_stands_aside_for_the_fresh_root_switch(config, monkeypatch):
 
     assert manager.prespawn(2) is False
     assert len(manager.actors) == 1
+
+
+def _spare_manager(config, monkeypatch, *, actors: int):
+    """A manager holding `actors` live FFN actors, with kills recorded."""
+    killed: list = []
+    created, removed = _stub_ray_and_platform(monkeypatch, never_ready=False)
+    import ray as _ray  # the double installed above
+
+    monkeypatch.setattr(_ray, "kill", killed.append, raising=False)
+    manager = FFNActorManager(config)
+    manager.actors = [SimpleNamespace(name=f"a{i}") for i in range(actors)]
+    manager.placement_groups = [SimpleNamespace(name=f"pg{i}") for i in range(actors)]
+    return manager, killed, created, removed
+
+
+def test_spare_is_off_unless_its_switch_is_on(config, monkeypatch):
+    """Default behaviour stays byte-identical so every measured window reproduces."""
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    monkeypatch.delenv("VLLM_AFD_FFN_SPARE", raising=False)
+    manager, killed, _, removed = _spare_manager(config, monkeypatch, actors=2)
+    leaving = manager.actors[-1]
+    leaving_pg = manager.placement_groups[-1]
+
+    asyncio.run(manager.spawn(1))
+
+    assert manager._spares == []
+    assert killed == [leaving], "without the switch a shrink still kills"
+    assert leaving_pg in removed, "and still returns the card to the cluster"
+
+
+def test_spare_needs_kept_actors_because_replace_all_would_kill_it(
+    config, monkeypatch
+):
+    """Under the replace-all rule spawn() kills everything it did not create, so a
+    spare kept there would be destroyed on the next resize."""
+    monkeypatch.delenv("VLLM_AFD_KEEP_FFN_ACTORS", raising=False)
+    monkeypatch.setenv("VLLM_AFD_FFN_SPARE", "1")
+    manager, _, _, _ = _spare_manager(config, monkeypatch, actors=2)
+
+    assert manager._spare_slots() == 0
+
+
+def test_a_shrink_keeps_the_leaving_rank_as_a_warm_spare(config, monkeypatch):
+    """The leaving rank is already a warm process on the very card the shrink
+    vacates, and release_roles has already released it, so it is the cheapest
+    possible newcomer for the grow back."""
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    monkeypatch.setenv("VLLM_AFD_FFN_SPARE", "1")
+    manager, killed, _, removed = _spare_manager(config, monkeypatch, actors=2)
+    leaving = manager.actors[-1]
+    leaving_pg = manager.placement_groups[-1]
+
+    asyncio.run(manager.spawn(1))
+
+    assert manager.actors == manager.actors[:1]
+    assert manager._spares == [(leaving, leaving_pg)]
+    assert killed == [], "a spare must not be killed"
+    assert leaving_pg not in removed, "it holds its card, which is the cost"
+
+
+def test_a_grow_back_reuses_the_spare_and_creates_no_actor(config, monkeypatch):
+    """The whole point: no Ray scheduling (3.8 s) and no import (25.2 s)."""
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    monkeypatch.setenv("VLLM_AFD_FFN_SPARE", "1")
+    manager, killed, _, _ = _spare_manager(config, monkeypatch, actors=2)
+    leaving = manager.actors[-1]
+    leaving_pg = manager.placement_groups[-1]
+    asyncio.run(manager.spawn(1))
+
+    asyncio.run(manager.spawn(2))
+
+    assert manager.actors[-1] is leaving, "the grow back got the warm process"
+    assert manager.placement_groups[-1] is leaving_pg, "on its own card"
+    assert manager._spares == []
+    assert killed == []
+
+
+def test_reserve_does_not_ask_for_a_card_a_spare_already_holds(config, monkeypatch):
+    """Reserving for a spare's card too would demand a device the final size does
+    not need, which is how a resize that fits gets refused."""
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    monkeypatch.setenv("VLLM_AFD_FFN_SPARE", "1")
+    manager, _, created, _ = _spare_manager(config, monkeypatch, actors=2)
+    asyncio.run(manager.spawn(1))
+    before = len(created)
+
+    asyncio.run(manager.reserve(2))
+
+    assert len(created) == before, "the spare's bundle covers the increase"
+    assert manager._reserved == []
+
+
+def test_shutdown_reaps_spares_so_a_card_does_not_leak(config, monkeypatch):
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    monkeypatch.setenv("VLLM_AFD_FFN_SPARE", "1")
+    manager, killed, _, removed = _spare_manager(config, monkeypatch, actors=2)
+    leaving = manager.actors[-1]
+    leaving_pg = manager.placement_groups[-1]
+    asyncio.run(manager.spawn(1))
+
+    manager.shutdown()
+
+    assert leaving in killed
+    assert leaving_pg in removed
+    assert manager._spares == []

@@ -270,6 +270,10 @@ class FFNActorManager:
         # Reserved but not yet populated groups, held between reserve() and
         # spawn() so a resize can secure devices before anything is torn down.
         self._reserved: list[PlacementGroup] = []
+        # Warm spares a shrink vacated: (actor, bundle) pairs kept alive so a
+        # later grow back reuses a process that has already imported and
+        # attached. See _spare_slots() for why this costs a reserved card.
+        self._spares: list[tuple[ActorHandle, PlacementGroup]] = []
 
     def _replaces_all(self, size: int) -> bool:
         from vllm.platforms import current_platform
@@ -298,6 +302,42 @@ class FFNActorManager:
             return False
         return bool(current_platform.device_type == "npu" and len(self.actors) != size)
 
+    def _spare_slots(self) -> int:
+        """How many warm spares to keep, from ``VLLM_AFD_FFN_SPARE``. 0 = off.
+
+        What this buys, measured: a grow spends 3.8 s on Ray scheduling the new
+        actor and 25.2 s on its torch/vLLM import before it announces itself
+        (queue 23, plog start 03:27:57.614 against an announce at 03:28:22,853).
+        A spare has already paid both.
+
+        What it costs, and it is NOT free: **a reserved card.** ``__init__``
+        reads Ray's accelerator ids and sets ``ASCEND_RT_VISIBLE_DEVICES`` from
+        its bundle at creation, and CANN reads that variable at *library load*,
+        so warming an actor binds it to one specific card. There is no
+        card-agnostic warm process that is handed a device later -- Ray cannot
+        reschedule an actor onto another placement group, and an actor on a
+        CPU-only bundle can never resolve a device at all. A spare therefore
+        holds its bundle for as long as it lives. Not binding a device is not
+        the same as not reserving it.
+
+        Why keeping a SHRINK's leaving rank is the variant worth having: the
+        card it holds is one the deployment just gave up, so in the shrunk
+        state it is idle anyway, and a grow back to the previous size is the
+        likeliest next operation from there. The cost lands where it is free.
+        A grow past the previous high-water mark still pays the full term.
+
+        Off by default, so every window measured so far stays reproducible, and
+        requires VLLM_AFD_KEEP_FFN_ACTORS=1 for the same reason prespawn does:
+        under the replace-all rule spawn() would kill what this kept.
+        """
+        if os.environ.get("VLLM_AFD_KEEP_FFN_ACTORS") != "1":
+            return 0
+        raw = os.environ.get("VLLM_AFD_FFN_SPARE", "0")
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 0
+
     async def reserve(self, size: int, timeout: float | None = None) -> None:
         """Create the placement groups a resize to ``size`` still needs.
 
@@ -325,7 +365,10 @@ class FFNActorManager:
         # reuses their bundles, so requesting a full second set would stack the
         # old and new devices on top of the final size and refuse a resize that
         # fits (observed: 4Ax1F -> 4Ax2F on six NPUs demanded 7).
-        needed = max(0, size - len(self.actors))
+        # A warm spare already holds a bundle, so it covers part of the
+        # increase; reserving for it too would demand a card the final size
+        # does not need and could refuse a resize that fits.
+        needed = max(0, size - len(self.actors) - len(self._spares))
         fresh: list[PlacementGroup] = []
         try:
             for _ in range(needed):
@@ -363,6 +406,14 @@ class FFNActorManager:
         vacated) and then from ``reserve()``'s reservations, so a resize never
         asks the cluster for old + new devices at once.
         """
+        # A spare is already a warm process on the very card its bundle holds,
+        # so it is strictly better than a fresh actor: no Ray scheduling, no
+        # import, and no device attach. Consume spares before reserved bundles.
+        while self._spares and len(self.actors) < size:
+            actor, pg = self._spares.pop(0)
+            self.actors.append(actor)
+            self.placement_groups.append(pg)
+
         import ray
         from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
         from vllm.ray.ray_env import get_env_vars_to_copy
@@ -474,8 +525,18 @@ class FFNActorManager:
             ray.kill(self.actors.pop())
             reusable.append(self.placement_groups.pop())
         while len(self.actors) > size:
-            ray.kill(self.actors.pop())
-            reusable.append(self.placement_groups.pop())
+            actor = self.actors.pop()
+            pg = self.placement_groups.pop()
+            # Keep the leaving rank as a warm spare rather than killing it. It
+            # has already been through release_role (release_roles runs over
+            # the pre-resize set, before this), so its executor is None and,
+            # with cb3169a2, its Ascend model-parallel globals are reset -- the
+            # state that made a kept process deadlock on re-entry.
+            if len(self._spares) < self._spare_slots():
+                self._spares.append((actor, pg))
+                continue
+            ray.kill(actor)
+            reusable.append(pg)
 
         kept = len(self.actors)
 
@@ -609,7 +670,16 @@ class FFNActorManager:
         for actor in self.actors:
             ray.kill(actor)
         self.actors.clear()
-        for pg in [*self.placement_groups, *self._reserved]:
+        # Spares are owned here too: they are live processes holding bundles,
+        # so leaving them out would leak a card on every teardown.
+        for actor, _ in self._spares:
+            ray.kill(actor)
+        for pg in [
+            *self.placement_groups,
+            *self._reserved,
+            *(pg for _, pg in self._spares),
+        ]:
             ray.util.remove_placement_group(pg)
         self.placement_groups.clear()
         self._reserved.clear()
+        self._spares.clear()
