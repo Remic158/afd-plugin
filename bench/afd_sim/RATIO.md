@@ -257,10 +257,25 @@ range. Beyond 4:1 that is `attention`, `ratio` and `rows_per_attention`.
   sign of turnover, which is consistent with a plateau beginning there and nothing else.
 - `ffn_row_s` was the stated weak point in the earlier version and is now bounded small, so
   the 1,024-row extrapolation it worried about no longer carries the result.
-- **The KV term is measured to be zero over the range that matters and has been dropped.** At
-  2:2 with 16 requests per card, TPOT is 0.262 s at prompts of 128, 512, 1024 and 1792 tokens,
-  flat to the millisecond; only TTFT moves, which is the 256-token chunk cap showing up as a
-  queue. The fit had already put it at 2.4e-9 ± 4.3e-9 s per token.
+- **The KV term is dropped, and it is bounded rather than zero.** At 2:2 with 16 requests per
+  card, TPOT is 0.262 s at prompts of 128, 512, 1024 and 1792 tokens, flat to the millisecond.
+  At 4:1 with 1 request in flight, post connector fix, the same sweep gives 0.1928 / 0.1935 /
+  0.1941 / 0.1943 s: **1.5 ms over a 14x change in prompt length, and monotone** (+0.7, +0.6,
+  +0.2), which four rising points make unlikely to be noise. So the bound is about **0.1 ms per
+  100 prompt tokens** — roughly 1.8 ms at the 2,048-token contexts the paper discusses, 0.9% of
+  a 195 ms step. Dropping the term is still right; the model simply under-predicts a long-prompt
+  step by about 1.5 ms, which is a known small bias well inside the boot spread.
+  One caution against refitting on those four points: **varying one sequence's prompt at 1 in
+  flight and varying the batch at a fixed prompt need not measure the same coefficient**, since
+  the first changes one sequence's KV read and the second the aggregate across the batch.
+- **Long prompts under load are not measuring saturated decode at all, and the cells must not be
+  mixed with the short-prompt ones.** At 4:1 with 512 in flight, TTFT p50 is 1.996 / 39.959 /
+  95.330 s at 128 / 512 / 1024 prompt tokens, and TPOT there *falls* with prompt length (0.2194 /
+  0.2136 / 0.2105) — the deployment is prefill-bound, requests trickle into decode, and the decode
+  batch is thinner than 512 in flight suggests. **For the limitations section, beside the
+  256-row dispatch cap: at 4:1 with 512 in flight, a 1,024-token prompt gives a 95 s TTFT p50.**
+  That is the chunk cap turning into a queue, and it bounds what any TTFT SLO can mean at long
+  prompts on this hardware.
 - Nothing here covers F > 2, graph mode, overlap, or a model whose expert count lets the
   hardware pick MC2. Each of those changes the fixed term, and the fixed term is 83% of the
   step.
