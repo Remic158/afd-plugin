@@ -331,13 +331,29 @@ directions do not behave alike:
 * **Shrink works.** A kept `FFNActor` re-enters and serves, because no fresh
   peer has to find it. This is also the direction that matters: it is the
   138.9 s window, and it is where a survivor needs the leaving rank's 27 GiB.
-* **Grow fails, reproducibly and from a clean boot.** A fresh rank cannot
-  reach a kept rank acting as the `rootInfo` root:
-  `hcclCommInitRootInfoConfig` parameter error, then
-  `EI0015 ... no rank in the communicator can connect to the root node`.
-  Suspected cause is residual HCCL root state in a process that has created
-  and destroyed several communicators (DP, EP, and the MC2 AFD groups), which
-  the bare three-process test never had.
+* **Grow fails, reproducibly and from a clean boot**, and the cause is open.
+  The kept rank roots and listens correctly; the fresh rank never completes
+  the rendezvous, and the root times out after exactly 120 s --
+  `EI0015 ... no rank in the communicator can connect to the root node ...
+  total connected num is [1]`. CANN rejects any `HCCL_CONNECT_TIMEOUT` below
+  120 s, so that floor is the operator's, not a chosen default.
+
+  What has been eliminated, each by a run or by reading: HCCL window size and
+  `HCCL_BUFFSIZE` alignment (a grow fails at 2048/512, 512/512, 256/256 and
+  with no `pg_options` at all, while a shrink works at 256/256); device memory
+  (the card is ~60 GB free throughout, since release empties it in 11 s);
+  communicator history, zero-communicator state, rendezvous direction and
+  options, over seven bare-process arms that all pass; per-thread device
+  context; the weight-loader file lock, which a local model directory never
+  takes; and the newcomer being mid-checkpoint, ruled out by eleven samples
+  showing no open `.safetensors` and no disk wait. The
+  `gRsCb is NULL` / `GetLocalHostIP` / `server[0.0.0.0]` lines that looked
+  like the cause belong to a *teardown* plog written minutes after the
+  failure, and are absent from a successful shrink's plog entirely.
+
+  Recorded here because a reader will otherwise re-derive the same dead ends.
+  The live question is narrow: between joining the store and the root's
+  timeout, where is the newcomer.
 
 The mover is unaffected on a shrink and blocked on a grow, for a reason worth
 writing down: **on a shrink the whole handover happens inside the pre-resize
