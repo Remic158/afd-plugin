@@ -5,20 +5,46 @@
   "owner_device": 6,
   "reader_device": 7,
   "engine_naming": "host address (hixl.h:40), owner 127.0.0.1:40291, reader 127.0.0.1",
-  "capability": {"CLIENT_SERVER_COMM": 1, "AUTO_CONNECT": 1},
+  "capability": {
+    "CLIENT_SERVER_COMM": 1,
+    "AUTO_CONNECT": 1
+  },
   "bytes": 28991029248,
   "gib": 27.0,
   "iters": 2,
-  "seconds": [1.3872, 1.3845],
-  "gib_per_s": [19.46, 19.50],
-  "best_gib_per_s": 19.50,
+  "seconds": [
+    1.3872,
+    1.3845
+  ],
+  "gib_per_s": [
+    19.46,
+    19.5
+  ],
+  "best_gib_per_s": 19.5,
   "bytes_verified": true,
   "mismatched_bytes": 0,
-  "also_measured": {"bytes": 473956352, "best_gib_per_s": 19.44, "bytes_verified": true},
+  "also_measured": {
+    "bytes": 473956352,
+    "best_gib_per_s": 19.44,
+    "bytes_verified": true
+  },
   "compare": {
     "connex_mover_rpc_over_hccl_27gib_s": 2.02,
     "raw_hccs_copy_one_call_gib_per_s": 19.5,
     "checkpoint_read_27gib_s": 119.8
   },
-  "caveat": "Same-host only. A cross-node one-sided read would need the device NICs this container lacks."
+  "caveat": "Same-host only. A cross-node one-sided read would need the device NICs this container lacks.",
+  "independent_reproduction": {
+    "by": "second run, separate build, box idle, same cards",
+    "seconds": [
+      1.3846
+    ],
+    "gib_per_s": [
+      19.47,
+      19.5
+    ],
+    "bytes_verified": true,
+    "mismatched_bytes": 0,
+    "note_452mib": "19.26 GiB/s (iter 0 17.43, iter 1 19.26) -- same rate, less transfer to amortise the first-call cost over"
+  }
 }

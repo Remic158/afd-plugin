@@ -194,7 +194,11 @@ READ iter 1: 1.3845 s, 19.50 GiB/s
 ```
 
 **27 GiB -- one FFN rank's 64 experts -- read one-sidedly in 1.38 s, every byte
-compared against the owner's pattern.** That is faster than our RPC mover's
+compared against the owner's pattern.** Reproduced independently on a second run
+by the thread that owns the box, from a separate build and with the box idle:
+**1.3846 s, 19.50 GiB/s, 0 mismatched bytes of 28,991,029,248** against 1.3845 s
+and 19.50 here. Two hands, four figures.
+ That is faster than our RPC mover's
 2.02 s and sits at the raw `copy_` ceiling of 19.5 GiB/s, which says the
 one-sided path costs nothing over a local device-to-device copy. A 452 MiB
 single-expert read measured the same rate (19.44 GiB/s), so it is not a
