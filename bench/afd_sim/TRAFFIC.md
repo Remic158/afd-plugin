@@ -334,28 +334,39 @@ not as precise F=2 figures.
   kept in the repo and in this file**, because the mechanism by which a
   fixed-demand replay mimics a ratio finding is itself a reusable lesson
   for reading any future real-trace replay against a fixed window.
-- **replay.py already supports exactly the confirmation this needs**: it
-  takes `--trace FILE` (one arrival time per line), overriding Poisson, with
-  no code changes required. Two trace files are ready for the box queue
-  (same 4,516 arrivals, same rate to within 0.5% — an earlier mismatch of
-  14.5% was caught by the box-owning thread and fixed before any box time
-  was spent — one real-BurstGPT-timed and one Poisson-timed, at
-  `/mnt/project-files/harness/afd_sim/traffic/`):
+- **Hardware confirmation landed, 2026-12-30 (`replay.py --trace`, no code
+  changes needed).** Four runs on the box, 4,516 requests each, 15.053 req/s
+  offered in all four (matched rate to within 0.5%, counterbalanced within
+  each boot), same recorded SLO (TTFT 1.5s, TPOT 0.4s):
 
-  ```bash
-  # at A=4 and A=6 (the widest the box runs), for each of the two trace files:
-  python3 replay.py --endpoint http://127.0.0.1:8000 --model qwen3-moe \
-      --system afd --topology attention=6,ffn=1 \
-      --trace hw_confirm_real_timing.txt --prompt-tokens 128 --output-tokens 32 \
-      --slo-ttft 1.5 --slo-tpot 0.4 --out confirm-real-6a1f.jsonl
-  python3 replay.py --endpoint http://127.0.0.1:8000 --model qwen3-moe \
-      --system afd --topology attention=6,ffn=1 \
-      --trace hw_confirm_poisson_timing.txt --prompt-tokens 128 --output-tokens 32 \
-      --slo-ttft 1.5 --slo-tpot 0.4 --out confirm-poisson-6a1f.jsonl
-  ```
+  | topology | arrivals | TTFT p50/p90 | TPOT p50 | goodput | attainment |
+  |---|---|---|---|---|---|
+  | 6:1 | Poisson | 0.665 / 0.825 s | 0.217 | 15.053 | 1.000 |
+  | 6:1 | real | 19.014 / 42.034 s | 0.220 | 0.640 | 0.043 |
+  | 4:1 | real | 44.185 / 88.063 s | 0.210 | 0.237 | 0.016 |
+  | 4:1 | Poisson | 0.591 / 0.771 s | 0.211 | 15.053 | 1.000 |
 
-  If the real-timed run shows meaningfully lower attainment than the
-  Poisson-timed run at the same A, same rate, same request size, that
-  confirms the simulated mechanism on hardware. (Repeat at A=4 as the
-  second point.) Queued with the SIGCOMM-27 research direction thread,
-  which owns the box.
+  **At matched rate, request count and SLO, real arrival timing alone
+  collapses goodput 24x (6:1) and 64x (4:1).** TPOT is flat at ~0.21s
+  throughout, so serving itself is untouched — the loss is entirely
+  queueing/admission under bursty arrivals, not degraded per-token service.
+  This is the strongest evidence in this document that arrival burstiness,
+  not just mean rate, is something a deployment needs to absorb.
+
+  **What this run does *not* establish**: whether burstier traffic widens
+  the *efficient ratio*, the simulator's "Correct test" claim above. Two
+  issues, both caught in review and corrected here rather than left in:
+  (1) 6:1 is seven total cards against 4:1's five, so the raw 2.70x
+  goodput ratio mixes topology with capacity — per card the bursty
+  advantage is **1.93x**, not 2.70x; (2) under Poisson, **both topologies
+  served the entire offered load** (goodput 15.053 = offered rate, neither
+  saturated), so that arm separates nothing — per card it even favors 4:1
+  (0.71x), for that reason alone, not because 4:1 is more efficient. A
+  saturating-Poisson run (high enough rate to saturate both topologies) is
+  queued as the follow-up that actually tests the ratio claim; this
+  section will be updated once it lands.
+
+  What stands as measured: **under bursty arrivals at 15.05 req/s, 6:1
+  delivers 1.93x the per-card goodput of 4:1**, and the burstiness
+  collapse itself (24x/64x) is real and solid, each topology compared only
+  against itself.
