@@ -382,15 +382,28 @@ still hold the half it is about to give up until the newcomer has read it. That
 ordering is exactly what ConneX's two-epoch placement protocol is for: route away
 from a slot, copy, then publish the destination as routable.
 
-Which makes the grow the stronger case for the protocol, not the weaker one. As
-the path stands it pays for the same 27 GiB **twice**: the survivor reloads the
-experts it already had, because the executor teardown precedes the decision about
-who survives, and the newcomer then reads from disk the very half the survivor was
-holding moments earlier. Only one of those reads is redundant for the survivor's
-own sake; the other is a read from the slowest source available of data that was
-resident on a peer card. It also pins the call-site constraint precisely: **the
-shed cannot happen in `release_role`**, because the half being shed is what the
-newcomer needs; it has to happen after the newcomer is in the group.
+As the path stands, a grow reads the same 27 GiB **twice**: the survivor reloads
+the experts it already had, because the executor teardown precedes the decision
+about who survives, and the newcomer then reads from disk the very half the
+survivor was holding moments earlier. In wall-clock terms only the second read
+costs anything -- the survivor's 30.54 s sits entirely inside the newcomer's and
+finishes about 14 s earlier, with both connector inits then landing within a
+millisecond of each other -- so the redundant read is wasted I/O rather than
+wasted window. It still pins the call-site constraint: **the shed cannot happen in
+`release_role`**, because the half being shed is what the newcomer needs; it has
+to happen after the newcomer is in the group.
+
+**The honest ceiling, which a reviewer will find if we do not state it.** That
+93.8 s grow breaks down from its own timestamps as roughly 8 s of drain, pause and
+release; **7.9 s of Ray actor spawn**; **23.9 s of Python, torch and vLLM import**
+in the newcomer; **46.7 s of newcomer weight read**; and 7.4 s of connector group
+creation and first dispatch. Substitute this mover's 2.02 s for that read and the
+grow projects to **about 49 s, of which 31.8 s is creating a process and importing
+torch.** So ConneX removes the largest term and then stops being the bottleneck:
+after it lands, the dominant cost is process creation, which no transport can
+touch and which wants warm standby actors instead. The **shrink** has no such
+ceiling, because no new process is created at all -- which is one more reason the
+two directions deserve separate numbers rather than a single headline figure.
 
 The shrink direction remains the simpler case for a different reason: **the whole
 handover happens inside the pre-resize communicator.** Every participant, the
