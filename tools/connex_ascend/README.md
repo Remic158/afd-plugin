@@ -585,11 +585,27 @@ The two pieces therefore have to land together to be worth either number. Stated
 plainly because a reviewer will do this arithmetic: 17% on its own looks thin, and
 the same work as the prerequisite for 45% does not.
 
+And the 51.5 s figure itself **assumes the survivor stops reloading**. It does not
+account for the survivor's own read, which the `mpreset-grow` arm hid only because
+that newcomer read cold and finished 14 s later; in the kept-actor run, with a warm
+cache, the survivor finished **last**. Replace the newcomer's read with a transfer
+of either speed and the survivor's ~38 s becomes the critical path. So the mover
+and the weights-resident-survivor fix are not merely better together -- without the
+second, the projection is simply wrong.
+
 Either way ConneX removes the largest term and then stops being the bottleneck:
 after it lands the dominant cost is process creation and interpreter warm-up,
 which no transport can touch. Substituting the one-sided 1.38 s for the mover's
-2.02 s moves that projection by six tenths of a second, which is the clearest
-statement of where the bytes now sit in this problem: nowhere.
+2.02 s moves that projection by six tenths of a second.
+
+Say that carefully, because the obvious overstatement is wrong: **every byte that
+has to cross between processes is now effectively free; the bytes that remain are
+a process re-reading what it never should have dropped.** The survivor's 38.37 s
+weight load at the grow is a disk read, not a wire transfer, and no transport
+touches it -- the survivor is not pulling from a peer, it is re-reading weights
+it was already holding because `release_role` tore down the executor that owned
+them. The fix for that is "stop freeing resident weights", not anything
+transport-shaped.
 
 **And the standby question is measured rather than argued, in both halves.** Ray
 starts the actor's process **eagerly** -- the newcomer's plog filename puts its
