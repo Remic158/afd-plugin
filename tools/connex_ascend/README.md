@@ -382,6 +382,16 @@ still hold the half it is about to give up until the newcomer has read it. That
 ordering is exactly what ConneX's two-epoch placement protocol is for: route away
 from a slot, copy, then publish the destination as routable.
 
+Which makes the grow the stronger case for the protocol, not the weaker one. As
+the path stands it pays for the same 27 GiB **twice**: the survivor reloads the
+experts it already had, because the executor teardown precedes the decision about
+who survives, and the newcomer then reads from disk the very half the survivor was
+holding moments earlier. Only one of those reads is redundant for the survivor's
+own sake; the other is a read from the slowest source available of data that was
+resident on a peer card. It also pins the call-site constraint precisely: **the
+shed cannot happen in `release_role`**, because the half being shed is what the
+newcomer needs; it has to happen after the newcomer is in the group.
+
 The shrink direction remains the simpler case for a different reason: **the whole
 handover happens inside the pre-resize communicator.** Every participant, the
 survivor and the rank about to leave, is already a member, so the per-pair
