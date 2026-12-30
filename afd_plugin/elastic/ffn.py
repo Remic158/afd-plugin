@@ -115,6 +115,86 @@ class FFNActor:
                 except Exception as exc:
                     logger.info("AFD release: %s raised %s", name, exc)
 
+    def _destroy_ascend_model_parallel(self) -> None:
+        """Clear vllm_ascend's process-global auxiliary groups.
+
+        This is the one piece of state a kept FFN actor carries across a
+        resize that nothing else tears down, and it is why the grow direction
+        deadlocks rather than erroring.
+
+        ``init_ascend_model_parallel`` opens with ``if
+        model_parallel_initialized(): return``, and
+        ``model_parallel_initialized()`` is ``_MC2 is not None``
+        (``vllm_ascend/distributed/parallel_state.py``). Those globals belong
+        to the *process*, not to the executor, and nothing on the elastic path
+        resets them: ``destroy_ascend_model_parallel`` has exactly one caller
+        in the whole stack, the FaaS platform teardown, and vllm_ascend does
+        not patch vLLM's ``destroy_model_parallel``, so
+        ``cleanup_dist_env_and_memory`` never reaches it.
+
+        So a survivor re-enters with ``_MC2`` still set, returns early and
+        builds none of the Ascend groups, while the fresh rank builds all of
+        them -- and those are ``new_group`` calls, collective over the whole
+        world. The newcomer then blocks on a group the survivor will never
+        join, with the store connections healthy and nothing to log, which is
+        what the live capture of a stalled grow shows: three established TCP
+        pairs between the two ranks, no ``SYN_SENT``, ``read_bytes`` zero, and
+        the survivor already past ``[EP Rank 0/2]``.
+
+        It also explains why the shrink direction works -- the survivor ends up
+        the only FFN rank, so there is no peer to deadlock with -- and why no
+        bare reproducer was ever found: none of those arms touches these
+        globals.
+
+        Ordering follows the FaaS precedent at
+        ``ffn_faas/platforms/npu/environment.py:184``: Ascend aux groups first,
+        while the c10d world they were built on is still alive, and only then
+        ``cleanup_dist_env_and_memory``. Set ``VLLM_AFD_RESET_ASCEND_MP=0`` to
+        restore the old behaviour for an A/B.
+        """
+        logger = logging.getLogger("vllm.afd_elastic_ffn")
+        try:
+            from vllm_ascend.distributed.parallel_state import (
+                destroy_ascend_model_parallel,
+                model_parallel_initialized,
+            )
+        except ImportError:
+            return
+        was_set = model_parallel_initialized()
+        try:
+            destroy_ascend_model_parallel()
+        except Exception:
+            # A coordinator whose process groups are already gone can raise on
+            # destroy. The globals still have to be cleared, or the next
+            # init_ascend_model_parallel returns early all the same, so fall
+            # back to resetting them directly.
+            logger.warning(
+                "AFD release: destroy_ascend_model_parallel raised; "
+                "clearing the globals directly",
+                exc_info=True,
+            )
+            import vllm_ascend.distributed.parallel_state as aps
+
+            for name in (
+                "_KVPP",
+                "_MC2",
+                "_MLP_TP",
+                "_LMTP",
+                "_EMBED_TP",
+                "_OTP",
+                "_QKV_IPROJ_TP",
+                "_GPROJ_TP",
+                "_SHARED_EXPERT_TP",
+                "_P_TP",
+                "_DYNAMIC_EPLB",
+            ):
+                if hasattr(aps, name):
+                    setattr(aps, name, None)
+        logger.warning(
+            "AFD release: Ascend model-parallel globals reset (were %s set)",
+            "" if was_set else "NOT",
+        )
+
     def release_role(self) -> None:
         import torch
         from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
@@ -133,6 +213,8 @@ class FFNActor:
                 # reason.
                 gc.collect()
                 self._abort_hccl_comms()
+            if os.environ.get("VLLM_AFD_RESET_ASCEND_MP") != "0":
+                self._destroy_ascend_model_parallel()
             cleanup_dist_env_and_memory()
             torch.npu.empty_cache()
             logger.info(
