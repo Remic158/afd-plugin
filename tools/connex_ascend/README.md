@@ -480,10 +480,13 @@ actors kept** -- `Loading weights took 53.75 seconds` at the shrink and
 exactly as `release_role` tearing down the executor predicts.
 
 Put as a share rather than as "the window is still a weight read", which
-overstates it: the longest single weight read covers **53.75 s of the 82.3 s
-shrink window (65%)** and **38.37 s of the 92.9 s grow window (41%)**, both at a
-warm page cache. So a weight read is the largest term in each window and the
-majority of only the shrink; the remainder -- drain, pause, Ray, import, warm-up,
+overstates it. **In this kept-actor run** the longest single weight read covers
+**53.75 s of the 82.3 s shrink window (65%)** and **38.37 s of the 92.9 s grow
+window (41%)**, warm page cache throughout. The replace-all baseline at the same
+load -- a different run, windows 72.9 s and 88.6 s, and the one the motivation
+figure plots -- gives **61% and 38%**. Name the run beside either pair; they are
+not two estimates of one quantity. So a weight read is the largest term in every
+window measured and the majority of only the shrink; the remainder -- drain, pause, Ray, import, warm-up,
 resume -- is what no transport can touch. It is still the term the 2.02 s
 transfer replaces, and nothing in the resize path has begun to avoid it.
 
