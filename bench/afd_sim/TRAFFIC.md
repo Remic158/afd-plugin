@@ -335,38 +335,46 @@ not as precise F=2 figures.
   fixed-demand replay mimics a ratio finding is itself a reusable lesson
   for reading any future real-trace replay against a fixed window.
 - **Hardware confirmation landed, 2026-12-30 (`replay.py --trace`, no code
-  changes needed).** Four runs on the box, 4,516 requests each, 15.053 req/s
-  offered in all four (matched rate to within 0.5%, counterbalanced within
-  each boot), same recorded SLO (TTFT 1.5s, TPOT 0.4s):
+  changes needed).** Four runs on the box, 4,516 requests each, offered
+  rate matched within each boot (counterbalanced 6:1 poisson→real, 4:1
+  real→poisson), same recorded SLO (TTFT 1.5s, TPOT 0.4s):
 
-  | topology | arrivals | TTFT p50/p90 | TPOT p50 | goodput | attainment |
-  |---|---|---|---|---|---|
-  | 6:1 | Poisson | 0.665 / 0.825 s | 0.217 | 15.053 | 1.000 |
-  | 6:1 | real | 19.014 / 42.034 s | 0.220 | 0.640 | 0.043 |
-  | 4:1 | real | 44.185 / 88.063 s | 0.210 | 0.237 | 0.016 |
-  | 4:1 | Poisson | 0.591 / 0.771 s | 0.211 | 15.053 | 1.000 |
+  | topology | arrivals | TTFT p50/p90 | TPOT p50 | goodput | throughput | attainment |
+  |---|---|---|---|---|---|---|
+  | 6:1 | Poisson | 0.665 / 0.825 s | 0.217 | 32.36 | 32.36 | 1.000 |
+  | 6:1 | real | 19.014 / 42.034 s | 0.220 | 1.39 | 32.71 | 0.043 |
+  | 4:1 | real | 44.185 / 88.063 s | 0.210 | 0.44 | 28.20 | 0.016 |
+  | 4:1 | Poisson | 0.591 / 0.771 s | 0.211 | 32.39 | 32.39 | 1.000 |
 
-  **At matched rate, request count and SLO, real arrival timing alone
-  collapses goodput 24x (6:1) and 64x (4:1).** TPOT is flat at ~0.21s
-  throughout, so serving itself is untouched — the loss is entirely
-  queueing/admission under bursty arrivals, not degraded per-token service.
-  This is the strongest evidence in this document that arrival burstiness,
-  not just mean rate, is something a deployment needs to absorb.
+  (An earlier pass reported 15.053 req/s offered and goodput-only figures;
+  that read the client's nominal configured duration instead of the
+  trace's actual ~132s span under `--trace FILE`, understating the rate
+  by ~2.3x. Fixed; attainment and TTFT percentiles were never affected by
+  that bug, only the rate and throughput/goodput figures. Corrected offered
+  rate was ~35 req/s.)
+
+  **The sharper, corrected headline: burstiness here does not cost
+  throughput, it costs deadlines.** At 6:1, throughput under real timing is
+  slightly *higher* than under Poisson (32.36 → 32.71) while attainment
+  falls to 0.043 — nearly every request still completed, just 19-44s late,
+  with TPOT flat at ~0.21s throughout (pure queueing, not degraded
+  per-token service). Goodput (attainment-gated throughput) still collapses
+  23x (6:1) and 73x (4:1) — this is the strongest evidence in this document
+  that arrival burstiness, not just mean rate, is something a deployment
+  needs to absorb.
 
   **What this run does *not* establish**: whether burstier traffic widens
   the *efficient ratio*, the simulator's "Correct test" claim above. Two
   issues, both caught in review and corrected here rather than left in:
-  (1) 6:1 is seven total cards against 4:1's five, so the raw 2.70x
-  goodput ratio mixes topology with capacity — per card the bursty
-  advantage is **1.93x**, not 2.70x; (2) under Poisson, **both topologies
-  served the entire offered load** (goodput 15.053 = offered rate, neither
-  saturated), so that arm separates nothing — per card it even favors 4:1
-  (0.71x), for that reason alone, not because 4:1 is more efficient. A
-  saturating-Poisson run (high enough rate to saturate both topologies) is
-  queued as the follow-up that actually tests the ratio claim; this
-  section will be updated once it lands.
+  (1) 6:1 is seven total cards against 4:1's five, so the raw goodput ratio
+  mixes topology with capacity — per card the bursty advantage is **1.93x**,
+  not the raw ratio; (2) under Poisson, **both topologies attained 1.000 at
+  ~32.4 req/s with TTFT p90 ~0.8s** — neither near saturation — so that arm
+  separates nothing about ratio efficiency either way. A saturating-Poisson
+  ladder (40/55/70/90 req/s, both topologies) is queued as the follow-up
+  that actually tests the ratio claim; this section will be updated once it
+  lands.
 
-  What stands as measured: **under bursty arrivals at 15.05 req/s, 6:1
-  delivers 1.93x the per-card goodput of 4:1**, and the burstiness
-  collapse itself (24x/64x) is real and solid, each topology compared only
-  against itself.
+  What stands as measured: **under bursty arrivals at ~35 req/s offered,
+  6:1 delivers 1.93x the per-card goodput of 4:1**, and the
+  throughput-holds/deadlines-don't mechanism above.
