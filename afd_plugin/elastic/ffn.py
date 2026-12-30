@@ -58,6 +58,43 @@ class FFNActor:
         # host that actually binds the stores, not on the API host.
         return get_ip(), get_open_ports_list(2)
 
+    def prewarm(self) -> None:
+        """Import and load everything ``initialize_role`` will need, early.
+
+        Creating the actor is cheap on purpose: this module imports only stdlib
+        at scope, and every heavy import in the class is method-local, so a
+        freshly created actor is a bare interpreter. That is why prespawning
+        alone moves only the ~7.9 s of Ray process start and leaves the ~23.9 s
+        of torch and vLLM import exactly where it was -- inside the resize
+        window, at the moment ``initialize_role`` first runs.
+
+        So a standby calls this instead. It performs the same imports
+        ``initialize_role`` does and then touches the accelerator, which is what
+        loads the CANN libraries and attaches the driver (they read
+        ``ASCEND_RT_VISIBLE_DEVICES`` at library load, and ``__init__`` has
+        already set it for this actor's own card). ``initialize_role`` then
+        finds all of it in ``sys.modules`` and the device already attached.
+
+        Ray runs an actor's methods in order, so an ``initialize_role`` call
+        queued behind this one cannot overtake it. Failures are swallowed: a
+        standby that could not warm up is still a correct standby, only a slow
+        one, and this must never be the thing that fails a resize.
+        """
+        logger = logging.getLogger("vllm.afd_elastic_ffn")
+        try:
+            import torch
+            from vllm.platforms.interface import (  # noqa: F401
+                set_assigned_physical_gpu_ids,
+            )
+            from vllm.utils.network_utils import get_ip  # noqa: F401
+            from vllm.v1.executor import Executor  # noqa: F401
+
+            # Not an allocation: enough to load the runtime and attach.
+            available = torch.npu.is_available()
+            logger.warning("AFD prewarm: imports done, accelerator=%s", available)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("AFD prewarm: skipped (%s: %s)", type(exc).__name__, exc)
+
     def initialize_role(self, config: VllmConfig) -> None:
         from vllm.platforms.interface import set_assigned_physical_gpu_ids
         from vllm.v1.executor import Executor
@@ -407,8 +444,15 @@ class FFNActorManager:
             return False
 
         logger = logging.getLogger("vllm.afd_elastic_ffn")
-        adding = size - len(self.actors)
+        before = len(self.actors)
+        adding = size - before
         self._create_actors(size)
+        # Fire and forget. Awaiting here would serialise the import into the
+        # control path and buy nothing; the whole point is that it runs while
+        # the old topology drains. Ray keeps an actor's calls in order, so the
+        # later initialize_role cannot overtake the warm-up.
+        for actor in self.actors[before:]:
+            actor.prewarm.remote()
         logger.warning(
             "AFD prespawn: %d FFN actor(s) started warm, before teardown", adding
         )

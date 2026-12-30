@@ -110,6 +110,10 @@ def _stub_ray_and_platform(monkeypatch, *, never_ready: bool):
         def remote(self):
             return _ActorHandle()
 
+        # A standby is warmed by a fire-and-forget remote call; the double only
+        # has to accept it.
+        prewarm = SimpleNamespace(remote=lambda: None)
+
     ray.remote = lambda cls: _ActorHandle()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "ray", ray)
     monkeypatch.setitem(sys.modules, "ray.util", util)
@@ -382,6 +386,42 @@ def test_prespawn_starts_a_grows_actors_before_anything_is_torn_down(
     assert len(manager.actors) == 2, "the newcomer must exist before release_roles"
     assert manager.placement_groups[-1] is created[0]
     assert manager._reserved == [], "the reservation was consumed, not stacked"
+
+
+def test_prespawn_warms_only_what_it_created_and_does_not_wait(config, monkeypatch):
+    """Prespawning alone moves ~7.9 s of process start; the ~23.9 s of torch and
+    vLLM import only moves if the standby is told to import. Every heavy import
+    in FFNActor is method-local, so a bare actor has loaded nothing."""
+    monkeypatch.setenv("VLLM_AFD_WARM_FFN_STANDBY", "1")
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    warmed: list = []
+
+    class _Warmable:
+        def __init__(self, name):
+            self.name = name
+            self.prewarm = SimpleNamespace(remote=lambda: warmed.append(self.name))
+
+    created, _ = _stub_ray_and_platform(monkeypatch, never_ready=False)
+    import ray as _ray  # the double installed above
+
+    counter = iter(range(1, 99))
+    survivor = _Warmable("survivor")
+
+    class _Handle:
+        def options(self, **kw):
+            return self
+
+        def remote(self):
+            return _Warmable(f"fresh{next(counter)}")
+
+    monkeypatch.setattr(_ray, "remote", lambda cls: _Handle(), raising=False)
+    manager = FFNActorManager(config)
+    manager.actors = [survivor]
+    manager.placement_groups = [object()]
+    asyncio.run(manager.reserve(2))
+
+    assert manager.prespawn(2) is True
+    assert warmed == ["fresh1"], "warm the newcomer, never the serving survivor"
 
 
 def test_prespawn_never_kills_so_a_shrink_is_untouched(config, monkeypatch):
