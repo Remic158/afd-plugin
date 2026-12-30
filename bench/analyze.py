@@ -160,6 +160,34 @@ class Run:
             )
         return out
 
+    def observed_duration(self) -> float:
+        """Wall seconds the run actually occupied, from the records themselves.
+
+        The recorded ``trace.duration_s`` is the *nominal* duration the client
+        was configured with. For a ``--trace FILE`` run it is not the trace's
+        span at all -- the file's own timestamps decide that -- so dividing by
+        it silently scales throughput and goodput by whatever the default
+        happened to be. That cost this project a wrong rate in a reported
+        table: four trace runs each divided 4,516 requests by 300 s and
+        reported 15.053 req/s for traces that spanned ~132 s.
+
+        So measure it: first arrival to last token, which is the window the
+        deployment was under load. Falls back to the nominal duration only
+        when the records carry no usable timestamps.
+        """
+        starts = [
+            r["t_arrival"] for r in self.requests if r.get("t_arrival") is not None
+        ]
+        ends = [
+            r[key]
+            for r in self.requests
+            for key in ("t_last_token", "t_first_token", "t_sent")
+            if r.get(key) is not None
+        ]
+        if not starts or not ends:
+            return float(self.meta.get("trace", {}).get("duration_s") or 0)
+        return max(ends) - min(starts)
+
     def summary(self) -> dict[str, Any]:
         lags = [v for v in (lag(r) for r in self.requests) if v is not None]
         lag_p99 = quantile(lags, 0.99)
@@ -167,7 +195,8 @@ class Run:
         ttfts = [v for v in (ttft(r) for r in ok) if v is not None]
         tpots = [v for v in (tpot(r) for r in ok) if v is not None]
         good = [r for r in self.requests if meets_slo(r, self.slo)]
-        duration = self.meta.get("trace", {}).get("duration_s") or 0
+        nominal = float(self.meta.get("trace", {}).get("duration_s") or 0)
+        duration = self.observed_duration()
         statuses: dict[str, int] = {}
         for rec in self.requests:
             key = str(rec.get("status"))
@@ -189,6 +218,14 @@ class Run:
             "slo_attainment": len(good) / len(self.requests)
             if self.requests
             else math.nan,
+            "duration_s": duration,
+            "duration_s_nominal": nominal,
+            # A trace-driven run records the nominal duration it was *configured*
+            # with, which is not the trace's span. Anything over 10% apart means
+            # the nominal figure must not be used as a denominator.
+            "duration_mismatch": bool(
+                nominal and abs(duration - nominal) / nominal > 0.10
+            ),
             "client_lag_p99": lag_p99,
             "client_lag_ok": bool(lag_p99 <= LAG_P99_REJECT_S)
             if not math.isnan(lag_p99)
