@@ -317,29 +317,21 @@ class FFNActorManager:
             raise
         self._reserved.extend(fresh)
 
-    async def spawn(self, size: int) -> None:
-        """Bring the actor set to ``size``, consuming reserved groups.
+    def _create_actors(
+        self, size: int, reusable: list[PlacementGroup] | None = None
+    ) -> None:
+        """Append fresh actors until the set holds ``size``. Never kills.
 
-        Actors replaced on NPU are killed, but their placement bundles are kept
-        and reused for the fresh processes: the process must change (HCCL), the
-        device slot does not. Releasing those bundles and reserving a full
-        second set would demand old + new devices at once, which refuses a
-        resize whose final size fits the host.
+        Bundles come first from ``reusable`` (slots a replaced actor has just
+        vacated) and then from ``reserve()``'s reservations, so a resize never
+        asks the cluster for old + new devices at once.
         """
         import ray
         from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
         from vllm.ray.ray_env import get_env_vars_to_copy
 
         device_key, _ = _device_attribution()
-        reusable: list[PlacementGroup] = []
-        while self._replaces_all(size) and self.actors:
-            ray.kill(self.actors.pop())
-            reusable.append(self.placement_groups.pop())
-        while len(self.actors) > size:
-            ray.kill(self.actors.pop())
-            reusable.append(self.placement_groups.pop())
-
-        kept = len(self.actors)
+        reusable = reusable if reusable is not None else []
 
         env_names = get_env_vars_to_copy(destination="AFD FFNActor")
         env = {name: os.environ[name] for name in env_names if name in os.environ}
@@ -376,6 +368,74 @@ class FFNActorManager:
                 .remote()
             )
             self.actors.append(actor)
+
+    def prespawn(self, size: int) -> bool:
+        """Start a grow's new actors *before* anything is torn down.
+
+        A measured grow (4A1F -> 4A2F, survivors kept, 93.8 s) spends 7.9 s on
+        Ray scheduling the new actor and a further 23.9 s on its torch and vLLM
+        imports before it announces itself -- 31.8 s of the window, and the
+        largest term left once the expert mover replaces the weight read. None
+        of it needs the old topology to be gone: ``FFNActor.__init__`` only
+        reads Ray's accelerator ids and sets ``executor`` to None, and
+        ``initialize_role`` is what calls ``init_device``, so an actor created
+        here is a warm Python process holding a bundle ``reserve()`` already
+        secured. Starting it while the deployment still serves takes the import
+        off the critical path.
+
+        Returns whether anything was created, and is a no-op unless all of:
+
+        * ``VLLM_AFD_WARM_FFN_STANDBY=1`` -- off by default, so the measured
+          window above stays reproducible.
+        * survivors are kept. With the replace-all rule in force every actor is
+          fresh anyway and ``spawn()`` would kill the ones created here.
+        * the resize grows the pool. This call never kills, so a shrink has no
+          newcomer to warm, and killing early would deny a leaving rank its
+          ``release_role``.
+        * ``VLLM_AFD_FRESH_FFN_ROOT`` is not set. That switch rotates the fresh
+          actors to the front of the list and keys on how many ``spawn()``
+          found already present, which prespawning would silently defeat.
+
+        Safe to call before ``release_roles()``: ``release_role`` does nothing
+        on an actor whose ``executor`` is None, which is what these have.
+        """
+        if os.environ.get("VLLM_AFD_WARM_FFN_STANDBY") != "1":
+            return False
+        if os.environ.get("VLLM_AFD_FRESH_FFN_ROOT") == "1":
+            return False
+        if self._replaces_all(size) or size <= len(self.actors):
+            return False
+
+        logger = logging.getLogger("vllm.afd_elastic_ffn")
+        adding = size - len(self.actors)
+        self._create_actors(size)
+        logger.warning(
+            "AFD prespawn: %d FFN actor(s) started warm, before teardown", adding
+        )
+        return True
+
+    async def spawn(self, size: int) -> None:
+        """Bring the actor set to ``size``, consuming reserved groups.
+
+        Actors replaced on NPU are killed, but their placement bundles are kept
+        and reused for the fresh processes: the process must change (HCCL), the
+        device slot does not. Releasing those bundles and reserving a full
+        second set would demand old + new devices at once, which refuses a
+        resize whose final size fits the host.
+        """
+        import ray
+
+        reusable: list[PlacementGroup] = []
+        while self._replaces_all(size) and self.actors:
+            ray.kill(self.actors.pop())
+            reusable.append(self.placement_groups.pop())
+        while len(self.actors) > size:
+            ray.kill(self.actors.pop())
+            reusable.append(self.placement_groups.pop())
+
+        kept = len(self.actors)
+
+        self._create_actors(size, reusable)
 
         # A grow that keeps survivors fails at the HCCL rendezvous: rank 1, the
         # fresh process, reports that no rank can connect to the root node

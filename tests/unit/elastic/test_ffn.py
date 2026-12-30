@@ -349,3 +349,68 @@ def test_release_role_survives_a_raising_destroy(monkeypatch):
     )
     assert ascend_ps._P_TP is None
     assert "cleanup_dist_env" in calls, "a raising destroy must not abort the teardown"
+
+
+def _prespawn_manager(config, monkeypatch, *, actors: int):
+    """A manager holding ``actors`` live actors, with Ray and the platform doubled."""
+    created, removed = _stub_ray_and_platform(monkeypatch, never_ready=False)
+    manager = FFNActorManager(config)
+    manager.actors = [SimpleNamespace() for _ in range(actors)]
+    manager.placement_groups = [object() for _ in range(actors)]
+    return manager, created, removed
+
+
+def test_prespawn_is_off_unless_its_switch_is_on(config, monkeypatch):
+    """Default behaviour must be byte-identical, so the 93.8 s grow reproduces."""
+    monkeypatch.delenv("VLLM_AFD_WARM_FFN_STANDBY", raising=False)
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    manager, _, _ = _prespawn_manager(config, monkeypatch, actors=1)
+
+    assert manager.prespawn(2) is False
+    assert len(manager.actors) == 1
+
+
+def test_prespawn_starts_a_grows_actors_before_anything_is_torn_down(
+    config, monkeypatch
+):
+    monkeypatch.setenv("VLLM_AFD_WARM_FFN_STANDBY", "1")
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    manager, created, _ = _prespawn_manager(config, monkeypatch, actors=1)
+    asyncio.run(manager.reserve(2))  # net increase: one bundle
+
+    assert manager.prespawn(2) is True
+    assert len(manager.actors) == 2, "the newcomer must exist before release_roles"
+    assert manager.placement_groups[-1] is created[0]
+    assert manager._reserved == [], "the reservation was consumed, not stacked"
+
+
+def test_prespawn_never_kills_so_a_shrink_is_untouched(config, monkeypatch):
+    """A leaving rank must keep its process until release_role has run on it."""
+    monkeypatch.setenv("VLLM_AFD_WARM_FFN_STANDBY", "1")
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    manager, _, removed = _prespawn_manager(config, monkeypatch, actors=2)
+
+    assert manager.prespawn(1) is False
+    assert len(manager.actors) == 2
+    assert removed == []
+
+
+def test_prespawn_stands_aside_for_the_replace_all_rule(config, monkeypatch):
+    """With survivors not kept, spawn() would kill whatever this created."""
+    monkeypatch.setenv("VLLM_AFD_WARM_FFN_STANDBY", "1")
+    monkeypatch.delenv("VLLM_AFD_KEEP_FFN_ACTORS", raising=False)
+    manager, _, _ = _prespawn_manager(config, monkeypatch, actors=1)
+
+    assert manager.prespawn(2) is False
+    assert len(manager.actors) == 1
+
+
+def test_prespawn_stands_aside_for_the_fresh_root_switch(config, monkeypatch):
+    """That switch keys on how many actors spawn() finds, which this would defeat."""
+    monkeypatch.setenv("VLLM_AFD_WARM_FFN_STANDBY", "1")
+    monkeypatch.setenv("VLLM_AFD_KEEP_FFN_ACTORS", "1")
+    monkeypatch.setenv("VLLM_AFD_FRESH_FFN_ROOT", "1")
+    manager, _, _ = _prespawn_manager(config, monkeypatch, actors=1)
+
+    assert manager.prespawn(2) is False
+    assert len(manager.actors) == 1

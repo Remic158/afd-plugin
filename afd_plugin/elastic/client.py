@@ -213,6 +213,12 @@ class ElasticAFDClient:
             await self.client.commit_elastic_ep()
             await self._await_eep_complete()
         else:
+            # Start a grow's new actors first, while the old topology is still
+            # up: their Ray scheduling and vLLM import is 31.8 s of a measured
+            # 93.8 s window and needs nothing torn down. No-op unless
+            # VLLM_AFD_WARM_FFN_STANDBY=1 and survivors are kept; a fresh actor
+            # holds no executor, so release_roles() below passes over it.
+            self.ffn.prespawn(target.ffn_dp)
             await self.ffn.release_roles()
             await self.ffn.spawn(target.ffn_dp)
             # Ask the *replacement* rank 0 for the endpoint. On Ascend the whole

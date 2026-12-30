@@ -30,6 +30,16 @@ class FakeFFN:
         self.generation += 1
         self.events.append(("f_actors", size))
 
+    # Records only when armed, so the off-by-default event sequence that every
+    # other test in this file asserts on stays exactly as it was.
+    warm_standby = False
+
+    def prespawn(self, size):
+        if not self.warm_standby:
+            return False
+        self.events.append(("f_prespawn", size))
+        return True
+
     async def resize_actors(self, size, timeout=None):
         await self.reserve(size, timeout)
         await self.spawn(size)
@@ -319,3 +329,23 @@ def test_native_min_bound_rejected_before_teardown(runtime):
         asyncio.run(runtime.controller.resize(2, "attention"))
     assert not runtime.events
     assert config.parallel_config.data_parallel_size == 4
+
+
+def test_warm_standby_starts_the_new_ffn_actor_before_the_release(runtime):
+    """The point of the switch: the newcomer's import happens while A still serves.
+
+    A measured 4A1F -> 4A2F grow spends 7.9 s on Ray scheduling the actor and
+    23.9 s on its imports, all of it after release_roles() today. Ordering is
+    the whole content of the change, so that is what this asserts.
+    """
+    runtime.controller.ffn.warm_standby = True
+    asyncio.run(runtime.controller.reserve(2, "ffn"))
+    asyncio.run(runtime.controller.resize(2, "ffn"))
+
+    events = runtime.events
+    assert ("f_prespawn", 2) in events
+    assert events.index(("f_prespawn", 2)) < events.index(("f_release_roles",)), (
+        "prespawn must run before anything is torn down, or it buys nothing"
+    )
+    assert events.index(("f_release_roles",)) < events.index(("f_actors", 2))
+    assert runtime.controller.topology.ffn_dp == 2
