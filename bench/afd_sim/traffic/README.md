@@ -34,6 +34,13 @@ python3 -m afd_sim.traffic.burstiness_control \
     --costs costs_postfix.json --burstgpt /path/BurstGPT_1.csv \
     --start 885600 --end 889200 --scale 24 \
     --out burstiness_sweep.csv
+
+# size-carrying hardware-confirmation traces (the original hw_confirm_*.txt
+# files carry arrival times only; this rebuilds the same windows with their
+# real per-request sizes attached, now that replay.py --trace accepts them):
+python3 -m afd_sim.traffic.sized_hw_traces \
+    --burstgpt /path/BurstGPT_1.csv --azure /path/AzureLLMInferenceTrace_conv.csv \
+    --poisson-times hw_confirm_poisson_timing.txt --out-dir .
 ```
 
 `loaders.py` reduces each trace to `(t_seconds, prompt_tokens, output_tokens)`
