@@ -81,6 +81,29 @@ def _retire_attention_graphs(worker: AFDNPUAttentionWorker) -> None:
     # the next capture (NPUModelRunner._check_and_update_cudagraph_mode).
     acl_graph._graph_params = None
     acl_graph._draft_graph_params = None
+    # MRV2 keeps its captured FULL graphs in runner.cudagraph_manager, outside
+    # the ACLGraphWrapper registry cleared above, so nothing here reaches them.
+    # Leaving them in place makes the post-resize re-capture trip
+    # "Graph already captured for BatchExecutionDescriptor(...)"
+    # (vllm/v1/worker/gpu/cudagraph_utils.py, assert desc not in self.graphs),
+    # which fails the resize after the switch has begun -- the service then
+    # cannot be restored from the plugin and has to be restarted. Measured on
+    # 910B2: an FFN grow 1->2 under FULL_DECODE_ONLY died exactly that way.
+    #
+    # Releasing rather than skipping is the correct repair, not just the
+    # convenient one: our connector sizes its dispatch buffer as
+    # mc2_global_bs = max_num_batched_tokens * (A + F), so an F resize changes
+    # the captured shapes. A graph kept across the switch would be wrong, not
+    # merely holding a stale pointer. _capture_descs survives release_graphs(),
+    # so needs_capture() still reports the work and commit-time
+    # compile_or_warm_up_model re-captures the same set at the new size.
+    #
+    # The GPU path has always done this (elastic/gpu.py); the NPU path never
+    # needed it while FULL capture was impossible here, and
+    # VLLM_AFD_MC2_STATIC_ROWS is what made it possible.
+    manager = getattr(runner, "cudagraph_manager", None)
+    if manager is not None:
+        manager.release_graphs()
     with set_current_vllm_config(worker.vllm_config):
         reset_compile_wrapper(runner.get_model())
     _bump_acl_graph_pool()

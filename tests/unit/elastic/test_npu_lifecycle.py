@@ -417,3 +417,62 @@ def test_finish_falls_back_to_rebuild_when_applied_config_differs(npu):
     worker.compile_or_warm_up_model = lambda: events.append("warmup")
     npu.module.finish_attention(worker)
     assert "allocate_kv" in events
+
+
+def test_release_drops_the_captured_full_graphs_too(npu, config):
+    """MRV2's FULL graphs live in runner.cudagraph_manager, outside the
+    ACLGraphWrapper registry, so retiring the wrappers does not reach them.
+    Leaving them made the post-resize re-capture trip "Graph already captured"
+    and killed the deployment on hardware (FFN grow 1->2 under
+    FULL_DECODE_ONLY). They must drop, and drop before the connector closes:
+    they encode the connector and the mc2_global_bs being retired, and an F
+    resize changes that size, so a kept graph would be wrong and not merely
+    stale."""
+    events = npu.events
+    model = SimpleNamespace()
+    runner = SimpleNamespace(
+        model=model,
+        get_model=lambda: model,
+        connector=SimpleNamespace(close=lambda: events.append("close_connector")),
+        _afd_pending_metadata="old",
+        cudagraph_manager=SimpleNamespace(
+            release_graphs=lambda: events.append("release_graphs")
+        ),
+    )
+    worker = SimpleNamespace(
+        model_runner=runner,
+        device="npu:0",
+        vllm_config=config,
+        afd_expected_role="attention",
+        afd_runtime_deferred=False,
+    )
+
+    npu.module.release_link(worker)
+
+    assert "release_graphs" in events, "captured FULL graphs were never released"
+    assert events.index("release_graphs") < events.index("close_connector"), (
+        "graphs must drop before their communicators are destroyed"
+    )
+
+
+def test_release_tolerates_a_runner_without_a_cudagraph_manager(npu, config):
+    """Eager deployments and minimally built runners have no manager at all;
+    the eager path must stay byte-identical."""
+    model = SimpleNamespace()
+    runner = SimpleNamespace(
+        model=model,
+        get_model=lambda: model,
+        connector=SimpleNamespace(close=lambda: npu.events.append("close_connector")),
+        _afd_pending_metadata="old",
+    )
+    worker = SimpleNamespace(
+        model_runner=runner,
+        device="npu:0",
+        vllm_config=config,
+        afd_expected_role="attention",
+        afd_runtime_deferred=False,
+    )
+
+    npu.module.release_link(worker)  # must not raise
+
+    assert worker.afd_runtime_deferred
