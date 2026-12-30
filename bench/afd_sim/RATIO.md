@@ -12,34 +12,66 @@ run it was never fitted on (TTFT p50 within 3 ms, attainment within 3 points) �
 
 ## The answer
 
-**For this configuration per-card goodput plateaus from about 6:1 and stays flat to 10:1.
-The nominal maximum is 7:1 to 8:1, but nothing in that plateau is resolvable** — the mean
-over arrival realizations moves by about as much as the ratios differ from each other.
-Past the plateau the decline is real: 4% by 16:1 and 11–13% by 24:1.
+**Per-card goodput plateaus and does not peak.** Two curves answer two different questions and
+both are given below, because they flatten at different ratios for a reason worth stating:
 
-95% SLO attainment, 128-token prompts and 32-token outputs, TTFT bound 1.5 s, TPOT bound
-0.4 s, `max-num-seqs` 128 per attention card, **mean of 8 arrival realizations ± their
-standard deviation**. The per-attention-card cost is pinned to measurement (below); both ends
-of its measured range are shown, because the level depends on it and the shape does not. The
-5.5 ms columns are the primary result — see the out-of-range test below:
+- **Saturated decode, measured on the box** (closed-loop, every slot full): flat from 4:1
+  onward — 408.1 / 441.9 / 476.4 / 482.5 / 484.7 tokens/s per card at 2:1 to 6:1 by boot mean.
+- **Goodput at a 95% attainment target under Poisson arrivals** (simulated): the rise is
+  steeper and the flat region starts later, around 6:1, running to about 10:1.
 
-| A:F | rate at 3.5 ms | goodput/card | rate at 5.5 ms | goodput/card |
+**6:1 — the widest ratio this box can run — is on the plateau on both.** The deliverable this
+work was commissioned for was a prediction beyond the testbed; the prediction is that there is
+nothing there to find.
+
+### The simulated curve, on post-fix costs
+
+Refitted on post-fix runs only (`harness/runs/sweep2/*.jsonl` plus the closed-loop probes),
+which gives `step_fixed_s` 0.1788 s, `attn_card_s` 3.675 ms ± 0.30, `expert_touch_s` 2.13e-4 s
+and everything else indistinguishable from zero. **The traffic thread fitted the same data
+independently and got the same values to the digit**, which is a reproduction rather than a
+confirmation — same code, same inputs — but does rule out a transcription error.
+
+95% SLO attainment, 128-token prompts, 32-token outputs, TTFT bound 1.5 s, TPOT bound 0.4 s,
+`max-num-seqs` 128 per attention card, **mean of 8 arrival realizations ± their standard
+deviation**. The req/s column is the per-card figure times the card count, not a separately
+measured offered rate:
+
+| A:F | goodput per card | goodput req/s | vs peak |
+|---|---|---|---|
+| 2:1 | 4.438 ± 0.054 | 13.3 | -22.2% |
+| 3:1 | 5.014 ± 0.058 | 20.1 | -12.1% |
+| 4:1 | 5.344 ± 0.069 | 26.7 | -6.3% |
+| 5:1 | 5.553 ± 0.075 | 33.3 | -2.6% |
+| 6:1 | 5.673 ± 0.065 | 39.7 | -0.5% |
+| **7:1** | **5.704 ± 0.091** | **45.6** | **peak** |
+| 8:1 | 5.678 ± 0.068 | 51.1 | -0.5% |
+| 10:1 | 5.658 ± 0.039 | 62.2 | -0.8% |
+| 12:1 | 5.593 ± 0.034 | 72.7 | -1.9% |
+
+F > 1 is not in this fit: there is no post-fix F = 2 data, and F = 1 already wins at every
+topology this hardware can run (see below), so the sweep is F = 1 only.
+
+### Why the two curves flatten at different ratios
+
+They are not in conflict, and the gap goes the direction it should. Run the same post-fix model
+**saturated**, with no arrival process, and it reproduces the measurement closely:
+
+| A | model step | model tokens/s per card | measured | error |
 |---|---|---|---|---|
-| 4:1 | 26.4 req/s | 5.033 ± 0.070 | 26.1 req/s | 4.961 ± 0.053 |
-| 5:1 | 32.9 | 5.228 ± 0.061 | 32.2 | 5.116 ± 0.059 |
-| 6:1 | 39.2 | 5.333 ± 0.065 | 38.1 | 5.179 ± 0.072 |
-| **7:1** | **45.2** | **5.388 ± 0.071** | **43.7** | **5.210 ± 0.058** |
-| 8:1 | 50.9 | 5.383 ± 0.046 | 48.9 | 5.170 ± 0.061 |
-| 9:1 | 56.6 | 5.381 ± 0.062 | 53.8 | 5.120 ± 0.062 |
-| 10:1 | 62.2 | 5.375 ± 0.050 | 58.6 | 5.071 ± 0.035 |
-| 12:1 | 72.8 | 5.315 ± 0.031 | 67.7 | 4.953 ± 0.028 |
-| 16:1 | 92.5 | 5.185 ± 0.047 | 84.1 | 4.708 ± 0.031 |
-| 20:1 | 110.0 | 4.979 ± 0.038 | 97.7 | 4.427 ± 0.027 |
-| 24:1 | 125.9 | 4.792 ± 0.040 | 109.8 | 4.173 ± 0.031 |
+| 2 | 213.4 ms | 399.9 | 408.1 | −2.0% |
+| 3 | 217.0 ms | 442.3 | 441.9 | +0.1% |
+| 4 | 220.7 ms | 463.9 | 476.4 | −2.6% |
+| 5 | 224.4 ms | 475.4 | 482.5 | −1.5% |
+| 6 | 228.1 ms | 481.1 | 484.7 | −0.8% |
 
-**6:1 — the widest ratio this box can run — is already on the plateau, within noise of its
-top, at both ends of the parameter range.** The deliverable this work was commissioned for
-was a prediction beyond the testbed; the prediction is that there is nothing there to find.
+So the model agrees with the hardware on saturated decode to within 2.6%. **The goodput curve
+rises more steeply because it also pays queueing, and queueing bites hardest where there are
+fewest decode slots** — slots are `max_num_seqs x A`, so a 2:1 deployment has a third of 6:1's.
+Saturated throughput asks what the cards can do once full; goodput at an attainment target asks
+what a deployment sized to that target delivers, and the second penalises narrow pools twice.
+**Quote the saturated curve for hardware efficiency and the goodput curve for sizing, and say
+which.** Neither moves 6:1 off the plateau.
 
 ### The answer depends on the load regime, and the fit is on pre-fix data
 
