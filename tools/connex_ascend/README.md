@@ -351,8 +351,11 @@ connections established in both directions and nothing to log on either side.
 Calling `destroy_ascend_model_parallel()` on a survivor before
 `cleanup_dist_env_and_memory()` fixes it: **grow 4:1 -> 4:2 now returns 200 in
 93.8 s with no rendezvous errors**, with two FFN pids in the run rather than
-four, and the survivor logging that the globals *were* set when it released. A
-shrink in the same build still works.
+four, and the survivor logging that the globals *were* set when it released. The
+shrink arm of the same build still works, at 74.6 s against 66.0 s and 77.1 s
+measured earlier, so the fix costs the working direction nothing measurable --
+and at 2:2 it logged one reset per survivor, so every kept actor observed was
+carrying that global.
 
 Three things that were ruled out along the way, recorded so a reader does not
 re-derive them: HCCL window size and `HCCL_BUFFSIZE` alignment (a grow failed at
@@ -368,8 +371,18 @@ absent from a successful shrink's plog entirely.
 **What this means for the mover, and the distinction matters.** The grow path is
 now *reachable* -- a fresh rank can join a group with a survivor -- but it is not
 yet cheap: `release_role` still tears down the executor, so the survivor reloaded
-weights for 30.54 s, and 93.8 s is a working grow rather than a fast one. The
-shrink direction remains the simpler case for a different reason: **the whole
+weights for 30.54 s, and 93.8 s is a working grow rather than a fast one.
+
+The two directions also need the handover pointed opposite ways, which is worth
+settling before either is built. On a **shrink** the survivor must *acquire* the
+leaving rank's 27 GiB, so the handover runs survivor-as-reader. On a **grow** the
+survivor *sheds* half its experts and needs nothing, while the newcomer must
+acquire 27 GiB -- so it runs newcomer-as-reader, and it requires the survivor to
+still hold the half it is about to give up until the newcomer has read it. That
+ordering is exactly what ConneX's two-epoch placement protocol is for: route away
+from a slot, copy, then publish the destination as routable.
+
+The shrink direction remains the simpler case for a different reason: **the whole
 handover happens inside the pre-resize communicator.** Every participant, the
 survivor and the rank about to leave, is already a member, so the per-pair
 subgroups can be built before the world narrows and no new rendezvous is needed
