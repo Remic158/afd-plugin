@@ -619,10 +619,30 @@ topology is already gone. Nor can it be fixed by calling it earlier: drain, paus
 and release together are about 8 s against 29 s of spawn plus import, so there is
 not enough window to hide it in.
 
-What the arithmetic actually asks for is a **permanently warm spare** -- a
-process that imports once at boot and is handed a device when one is needed,
-costing host memory and no device. That is a different change from a
-resize-time prespawn, and it is the only remaining way to reach the 25.2 s. The **shrink** has no such ceiling,
+What the arithmetic asks for instead is a **permanently warm spare**: a process
+that imports once at boot rather than at resize time. That is a different change
+from a resize-time prespawn, and it is the only remaining way to reach the
+25.2 s.
+
+**On Ascend it costs a reserved card, and that correction matters more than the
+idea.** `FFNActor.__init__` reads its accelerator ids from its placement-group
+bundle and sets `ASCEND_RT_VISIBLE_DEVICES` at creation, and CANN reads that
+variable **at library load**, not at `aclInit` -- which is the same property that
+made an actor on a CPU-only bundle unable to resolve a device at all. So the
+import *is* the binding: a warm spare is warm for **one** card and holds that
+card's bundle for as long as it lives. There is no card-agnostic warm actor to
+hand a device later, because Ray cannot reschedule an actor onto another
+placement group after creation. The honest trade is **about 29 s of grow window
+for one reserved card**, which on this box is often unaffordable: 6:1 already
+uses seven of eight, so the spare would occupy the only card a grow could expand
+onto.
+
+One variant escapes the trade, and it fits what elasticity is for: **keep the
+spare on the card a shrink has just vacated.** In the shrunk state that card is
+idle anyway, and a grow back is the likeliest next operation, so the spare costs
+nothing exactly when it pays. The common shrink-then-grow cycle gets a nearly
+free grow, and only a grow past the previous high-water mark pays the full 29 s.
+Unbuilt and unmeasured -- no number should be attached to it yet. The **shrink** has no such ceiling,
 because no new process is created at all, and it is also the direction the
 published C1 row already measures -- so it is where a before-and-after lands on
 numbers a reviewer can check. Two directions, two numbers, and the shrink is the
