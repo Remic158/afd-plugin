@@ -24,6 +24,7 @@ import os
 import random
 import sys
 import time
+from dataclasses import dataclass
 from typing import Any
 
 try:
@@ -67,31 +68,74 @@ def parse_scale(text: str) -> tuple[str, int, float]:
     return role.strip(), int(size), float(at)
 
 
-def poisson_arrivals(rate: float, duration: float, seed: int) -> list[float]:
+def _median(values: list[int]) -> int | None:
+    """Median of a trace's sizes, for the run header. None when unsized."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def poisson_arrivals(rate: float, duration: float, seed: int) -> list[Arrival]:
+    """Synthetic arrivals carry no sizes, so the global flags apply to all."""
     rng = random.Random(seed)
-    times: list[float] = []
+    times: list[Arrival] = []
     t = 0.0
     while True:
         t += rng.expovariate(rate)
         if t >= duration:
             return times
-        times.append(t)
+        times.append(Arrival(t))
 
 
-def load_arrivals(path: str, duration: float) -> list[float]:
-    """One arrival time in seconds per line, or a JSONL with an ``arrival`` key."""
-    times: list[float] = []
+@dataclass(frozen=True)
+class Arrival:
+    """When a request arrives, and how big it is if the trace says so.
+
+    ``prompt_tokens``/``output_tokens`` are None when the trace carries only a
+    time, which is the older format and still the common case. The caller then
+    falls back to the global flags.
+    """
+
+    t: float
+    prompt_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+def load_arrivals(path: str, duration: float) -> list[Arrival]:
+    """Arrivals from a trace file, with per-request sizes when present.
+
+    Two formats. A bare number per line is an arrival time in seconds. A JSONL
+    line carries ``arrival`` and may also carry ``prompt_tokens`` and
+    ``output_tokens`` (``input_tokens`` and ``completion_tokens`` accepted, since
+    that is what BurstGPT and Azure call them).
+
+    Per-request sizes matter more than they look: replaying a real trace's
+    *timing* while sending a fixed synthetic request size throws away the
+    dimension the simulator says dominates real-world TTFT. Every hardware
+    number in this project up to 2026-12-30 was taken at one request shape.
+    """
+    arrivals: list[Arrival] = []
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
-            if line.startswith("{"):
-                times.append(float(json.loads(line)["arrival"]))
-            else:
-                times.append(float(line))
-    times.sort()
-    return [t for t in times if t < duration]
+            if not line.startswith("{"):
+                arrivals.append(Arrival(float(line)))
+                continue
+            rec = json.loads(line)
+            prompt = rec.get("prompt_tokens", rec.get("input_tokens"))
+            output = rec.get("output_tokens", rec.get("completion_tokens"))
+            arrivals.append(
+                Arrival(
+                    float(rec["arrival"]),
+                    int(prompt) if prompt is not None else None,
+                    int(output) if output is not None else None,
+                )
+            )
+    arrivals.sort(key=lambda a: a.t)
+    return [a for a in arrivals if a.t < duration]
 
 
 def build_prompt(approx_tokens: int, rng: random.Random) -> str:
@@ -121,6 +165,7 @@ async def one_request(
     t_arrival: float,
     prompt: str,
     args: argparse.Namespace,
+    max_tokens: int | None = None,
 ) -> None:
     record: dict[str, Any] = {
         "type": "request",
@@ -139,7 +184,7 @@ async def one_request(
     body = {
         "model": args.model,
         "prompt": prompt,
-        "max_tokens": args.output_tokens,
+        "max_tokens": args.output_tokens if max_tokens is None else max_tokens,
         "temperature": 0.0,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -389,8 +434,21 @@ async def main_async(args: argparse.Namespace) -> int:
                 "duration_s": args.duration,
                 "seed": args.seed,
                 "requests": len(arrivals),
+                # The flags, which apply to any arrival the trace left unsized.
                 "prompt_tokens": args.prompt_tokens,
                 "output_tokens": args.output_tokens,
+                # And what the trace itself supplied, so a reader can tell a
+                # real-size replay from a fixed-shape one without re-parsing
+                # every record. A run with sized=0 is a fixed-shape run.
+                "sized_requests": sum(
+                    1 for a in arrivals if a.prompt_tokens is not None
+                ),
+                "prompt_tokens_median": _median(
+                    [a.prompt_tokens for a in arrivals if a.prompt_tokens is not None]
+                ),
+                "output_tokens_median": _median(
+                    [a.output_tokens for a in arrivals if a.output_tokens is not None]
+                ),
             },
             "slo": {"ttft_s": args.slo_ttft, "tpot_s": args.slo_tpot},
             "notes": args.notes,
@@ -418,17 +476,30 @@ async def main_async(args: argparse.Namespace) -> int:
 
         inflight: list[asyncio.Task[None]] = []
         worst_lag = 0.0
-        for index, t_arrival in enumerate(arrivals):
+        for index, arrival in enumerate(arrivals):
+            t_arrival = arrival.t
             delay = t_arrival - (time.monotonic() - t0)
             if delay > 0:
                 await asyncio.sleep(delay)
             else:
                 worst_lag = max(worst_lag, -delay)
-            prompt = build_prompt(args.prompt_tokens, rng)
+            prompt = build_prompt(
+                arrival.prompt_tokens
+                if arrival.prompt_tokens is not None
+                else args.prompt_tokens,
+                rng,
+            )
             inflight.append(
                 asyncio.create_task(
                     one_request(
-                        session, writer, t0, f"r{index:06d}", t_arrival, prompt, args
+                        session,
+                        writer,
+                        t0,
+                        f"r{index:06d}",
+                        t_arrival,
+                        prompt,
+                        args,
+                        arrival.output_tokens,
                     )
                 )
             )
