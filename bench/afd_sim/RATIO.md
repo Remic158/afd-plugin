@@ -74,53 +74,57 @@ Closed-loop measurement at a fixed number in flight, 128 requests per attention 
 256, all three topologies carrying the connector fix. Saturated decode throughput per card is
 just `128 x A / (step x (A + 1))` — no fit, no simulator:
 
-| A:F | boots | step | in flight | tokens/s per card | vs best |
+| A:F | boots | steps | tokens/s per card | **boot mean** | spread |
 |---|---|---|---|---|---|
-| 2:1 | **1** | 0.2091 s | 256 | 408.1 | −16.0% |
-| 3:1 | 2 | 0.2220, 0.2125 s | 384 | 432.4, 451.8 | −7.0% (repeat) |
-| 4:1 | 2 | 0.2140, 0.2159 s | 512 | 478.5, 474.3 | −2.0% (mean) |
-| 5:1 | **1** | 0.2195 s | 640 | 486.0 | best |
-| 6:1 | 2 | 0.2306, 0.2221 s | 768 | 475.8, 494.0 | −0.3% (mean) |
+| 2:1 | **1** | 0.2091 s | 408.1 | 408.1 | — |
+| 3:1 | 2 | 0.2220, 0.2125 s | 432.4, 451.8 | 441.9 | 4.4% |
+| 4:1 | 2 | 0.2140, 0.2159 s | 478.5, 474.3 | 476.4 | 0.9% |
+| 5:1 | 2 | 0.2195, 0.2226 s | 486.0, 479.2 | 482.5 | 1.4% |
+| 6:1 | 2 | 0.2306, 0.2221 s | 475.8, 494.0 | 484.7 | 3.8% |
 
-The boot count per cell is given because the per-card slope depends on how repeats are
-combined, and a reader can only check that choice knowing which cells are single boots.
-**2:1 and 5:1 are single boots**; a 5:1 repeat is queued and registered in `PREDICTIONS.md`.
-
-Means by A: **408.1 / 432.4 / 476.4 / 486.0 / 484.9 tokens/s per card.** So there is a steep
-rise from 2:1 to 4:1 of 17%, then **4:1, 5:1 and 6:1 flat within the boot spread**, and the
-plateau's near edge is bracketed between 3:1 and 4:1 rather than extrapolated.
-
-With the 3:1 repeat in, per-card throughput is a clean monotone rise that flattens:
-**408.1 / 451.8 / 476.4 / 486.0 / 484.7** at A = 2 to 6, i.e. +10.7%, +5.5%, +2.0%, −0.3%
-between neighbours. The five-point fit is **4.15 ms per attention card with every residual
-under 1.6 ms.**
+**By boot mean: 408.1 / 441.9 / 476.4 / 482.5 / 484.7 tokens/s per card** — monotone, rising
++8.3%, +7.8%, +1.3%, +0.4% between neighbours, so it flattens hard after 4:1. The boot mean is
+the primary figure because a deployment draws whichever boot it draws. **2:1 is the only cell
+still resting on a single boot**, and it is the least load-bearing, 16% below the plateau and
+far from any claimed optimum.
 
 On the 1.5%-of-peak criterion used throughout this file, **the plateau is 4:1 to 6:1 and the
-near edge lies between 3:1 and 4:1**: 3:1 is 7.0% below the peak and 4:1 is 2.0% below. (It is
-not between 2:1 and 3:1 — that reading uses a looser tolerance than the rest of the table.)
-Taking the mean of both 3:1 boots instead of the repeat puts 3:1 at 441.9, 9.1% below, which
-moves nothing.
+near edge lies between 3:1 and 4:1**: 3:1 is 8.8% below the peak and 4:1 is 1.7% below.
 
-**Boot noise is not uniform and it is not symmetric.** The pairs differ by 1.9, 8.5 and 9.5 ms,
-and in each the faster boot lands nearer the line, so each topology appears to have a floor that
-a boot adds delay to. Quote the 6:1 mean of 484.7 rather than either boot. And note what the 3:1
-pair proves: the two boots differ by **0.9 ms at 1 in flight and 9.5 ms at 384**, so a cheap
-unloaded cell carries no information about the loaded offset and cannot be used to vet it. The two 6:1 boots differ by 3.7%, which is the ~5% same-topology spread already
-on record, so no interior maximum is resolvable anywhere in that range. The plateau's near
-edge is measured, not modelled, and it lies between 2:1 and 4:1; the widest ratio the hardware
-can form sits on the plateau. **The model is only needed past 6:1**, which is where no
-measurement can go — and since its level comes from pre-fix runs, the measurement should be
-read as authoritative over the whole 2:1 to 6:1 range in preference to the sweep table above.
+### Why no peak is named, as a matter of record
 
-The loaded per-card cost over A = 2 to 6 is **3.35 to 5.05 ms depending on which 6:1 boot is
-used** (3.35 on the repeat alone, which fits the four points with the smallest residuals at
-±1.3 ms; 5.05 on the first boot; 4.20 on their mean). The unloaded column is much cleaner:
-0.1885 / 0.1931 / 0.1961 / 0.1983 s at A = 2 / 4 / 5 / 6 is **2.48 ms per card, linear, with
-residuals under 0.3 ms** — pure exchange width, since one request in total leaves five of the
-six attention ranks idle at 6:1.
+The nominal maximum has moved every time a cell was added or repeated, and every move was
+inside the boot spread:
 
-These three cells carry the connector fix and the sweep above does not, a shift of about 9 ms,
-so the two tables must not be placed side by side. Each is internally consistent.
+| pass | nominal peak | moved by |
+|---|---|---|
+| fitted model, 8 arrival realizations | 8:1 | — |
+| after the closed-loop cells | 5:1 | three ratios |
+| after the 5:1 and 6:1 repeats | 6:1 | one ratio, a 0.48% gap against spreads of 1.4% and 3.8% |
+
+**That history is the argument for a plateau, better than asserting flatness once.** A quantity
+whose maximum relocates across three passes while the curve's shape is reproduced every time is
+a flat region being sampled, not a peak being measured. The paper should name a range and not a
+number.
+
+### A retraction: the first 3:1 boot should not have been discarded
+
+An earlier version of this file reported 3:1 as 451.8, the repeat alone, on the grounds that the
+first boot's step sat above both 4:1 and 5:1 and so "must" have been slow. That was an inference
+from the shape the cell was being used to establish, not independent evidence — and the first
+boot's weight load was in fact the *faster* of the two. **3:1 is reported as the mean of both
+boots, 441.9.** The pre-registered prediction of 212.3 ms still scores as a hit on what it
+predicted, the repeat's own value of 212.5 ms, but the inference drawn from that hit does not
+stand.
+
+One residue survives and is worth stating rather than smoothing: **by boot mean the step at 3:1
+is still 2.3 ms above the line through its neighbours** (A=3 at 217.25 ms against A=4 at
+214.95 ms), so the step curve has a small bump at A=3 even though the throughput curve is
+monotone, since dividing by A+1 absorbs it. At 2.3 ms it is inside the boot spread and not worth
+chasing further.
+
+The loaded per-card cost fitted on boot means is **3.83 ms, with residuals up to 3.34 ms** — the
+3:1 bump is most of that. Treatments and what each answers are in `PREDICTIONS.md`.
 
 ### How far the plateau extends is the soft part of this answer
 

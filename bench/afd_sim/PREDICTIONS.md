@@ -438,3 +438,21 @@ draws, and **the fastest is what the hardware can do.** No conclusion here chang
 State which is being quoted each time, and state the boot count per cell, since the difference
 between 4.15 and 3.30 is a choice only a reader who knows that 2:1 and 5:1 were single boots
 can check.
+
+## Outcome: the 5:1 repeat — 0.6 ms over the band
+
+Registered 218–222 ms, ~70% confidence within 2 ms of 219.5, with ≥225 meaning "this boot is
+the slow one" and ≤216 the informative surprise. **Measured 222.6 ms** — 0.6 ms past the top
+edge, well inside the 225 ms threshold. Not a clean hit and not a miss; nothing in the
+conclusions moves, and the one-sided-offset reasoning that produced the band held up, since the
+repeat came in slower rather than faster as predicted.
+
+5:1 now has two boots, which was the point: it had been carrying the most weight as the former
+nominal top while resting on one. **Only 2:1 is still a singleton**, and it is the least
+load-bearing cell — 16% below the plateau and far from any claimed optimum. Worth a repeat only
+if the box is otherwise idle, because it anchors the size of the rise into the plateau: a 5%
+boot offset there would move "+17% from 2:1 to 4:1" to roughly +12% or +22%.
+
+Five registrations now: two hits (the latency floor, the 3:1 repeat), two near misses by under
+1 ms (5:1 and its repeat), one miss (the first 3:1 cell, where the repeat showed the
+measurement was at fault rather than the prediction).
