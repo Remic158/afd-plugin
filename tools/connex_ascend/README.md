@@ -133,12 +133,23 @@ larger table.
 **Stated precisely, because an earlier draft of this file overclaimed it.**
 Ascend *does* have one-sided transfer, and it is present in the stack we are
 running. CANN 9.3.0.P253 on this box ships **HIXL** (`libcann_hixl.so`,
-`include/hixl/hixl.h`, a Python binding) and the **ADXL** engine headers, whose
-API is the registered-memory shape a one-sided read needs: `RegisterMem` /
-`DeregisterMem`, a `TransferReq` posted against a remote engine, and
-`GetTransferStatus` / `GetNotifies` to complete it. `libhccl.so` exports
-`HcclGetRemoteBuff`, `HcclChannelGetRemoteMems`, `HcclCommMemReg` and
-`HcclDevMemAcquire`. vllm-ascend's own KV-pool guide documents Mooncake's
+`include/hixl/hixl.h`, a Python binding) and the **ADXL** engine headers, and
+the primitive is first-class rather than implied. `include/hixl/hixl_types.h:61`:
+
+```c
+enum TransferOp { READ, WRITE };
+```
+
+with `TransferSync` / `TransferAsync(const AscendString &remote_engine,
+TransferOp operation, const std::vector<TransferOpDesc> &op_descs, ...)`,
+`RegisterMem(const MemDesc &, MemType, MemHandle &)`, and a `TransferOpDesc`
+carrying a `uintptr_t remote_addr`. Register memory, then issue a READ against a
+named remote engine at a remote address: RDMA-read semantics, which is exactly
+what ConneX's design asks for. `libhccl.so` also carries `HcclGetRemoteBuff`,
+`HcclChannelGetRemoteMems`, `HcclCommMemReg` and `HcclDevMemAcquire` -- found
+with `strings` and `grep -rl`, **not** with `nm -D --defined-only`, which shows
+none of them, so anyone re-checking with nm alone will wrongly conclude they are
+absent. vllm-ascend's own KV-pool guide documents Mooncake's
 `protocol: ascend` path -- HIXL underneath -- on the **800I/800T A2 series**,
 which is this chip, and describes "HCCL one-sided connections" created lazily
 with a one-sided listen port. So the capability exists on this hardware
