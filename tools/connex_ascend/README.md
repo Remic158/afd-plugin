@@ -409,12 +409,20 @@ transfer, about 4.4 s, and the grow projects to **≈51.5 s** -- of which **31.8
 is creating a process and importing torch.**
 
 **That projection assumes the survivor keeps its weights, and today it does not.**
-The survivor's own 30.54 s reload is currently free because it hides inside the
-newcomer's 44.27 s and finishes about 14 s earlier. Shrink the newcomer's read to
-two seconds and there is nothing left for it to hide inside: the survivor's reload
-becomes the critical path and the grow lands nearer **78 s**. So the mover and the
-weights-resident survivor have to land together to get either number -- the mover
-alone buys about 16 s of a 93.8 s window, and the pair buy 42.
+The resize fires both reads at once -- the survivor's starts at 00:16:34.04 and the
+newcomer's at 00:16:34.24, **200 ms apart** -- so the survivor's 30.54 s is free
+only because the newcomer's 44.27 s runs 14 s longer and hides it. None of it
+precedes the newcomer's read, so all of it is exposed the moment that read goes
+away: the gate from the newcomer's announce to connector init is 48.7 s today, and
+with the mover the survivor still cannot finish before 32.8 s after that announce.
+So the grow lands at **77.9 s**, not 51.5 s, until the survivor stops reloading:
+
+* mover alone: 93.8 -> **77.9 s**, 15.9 s bought
+* mover plus a weights-resident survivor: 93.8 -> **51.5 s**, 42.3 s bought
+
+The two pieces therefore have to land together to be worth either number. Stated
+plainly because a reviewer will do this arithmetic: 17% on its own looks thin, and
+the same work as the prerequisite for 45% does not.
 
 Either way ConneX removes the largest term and then stops being the bottleneck:
 after it lands the dominant cost is process creation, which no transport can touch
