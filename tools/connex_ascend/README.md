@@ -15,10 +15,11 @@ disaggregation axis, and a record of what it buys and where it stops.
 Short version: **it buys the expensive half.** Its mover carries a whole FFN
 rank's experts between two live FFN processes in 2.02 s where the baseline
 resize spends 119.8 s reading the same weights off disk. What it cannot buy is
-failure recovery -- not because Ascend lacks one-sided reads, but because the
-fabric they need is not configured in this container and ConneX's read path has
-no Ascend backend written for it. That distinction is stated carefully in
-section 1, because the whole negative result rests on it.
+failure recovery -- and the reason is now narrower than this file first claimed.
+Ascend's one-sided READ **works on this box**, verified at 19.50 GiB/s with no
+fabric configuration at all (section 1), so what is left is that ConneX's own
+read path has no Ascend backend written for it. A software gap, and one the
+probe in `hixl_probe/` shows is fillable.
 
 ## Layout
 
@@ -29,6 +30,7 @@ section 1, because the whole negative result rests on it.
 | `move_bench.py` | Moves expert weights between NPUs with ConneX's own `EPController` and reports bandwidth; also runs ConneX's placement epochs over NPU tensors |
 | `raw_d2d.py` | Raw HCCS device-to-device baseline, so the mover's framing cost can be separated from the fabric's |
 | `reshard_check.py` | CPU dry run of the shrink handover: a 64-slot source read into a 128-slot destination, layer by layer -- the asymmetric case upstream cannot express |
+| `hixl_probe/` | A two-process C++ probe that answers whether CANN's HIXL can do a **real one-sided READ** on this box with no device-NIC configuration. It can: 27 GiB in 1.38 s, bytes verified |
 | `results/` | The JSON each run writes, as measured on 910B2 cards 6 and 7 |
 
 Install on the box without disturbing the pinned torch:
@@ -61,10 +63,17 @@ transfer that silently moved nothing would fail rather than post a number.
 | raw HCCS, expert-sized 9 MiB chunks (399 calls) | 15.7 | 1.7 s |
 | ConneX mover, one process, 64 experts x 48 layers (6,144 reads) | 11.0 | 2.45 s |
 | **ConneX mover, two processes over HCCL, same shape** | **13.3** | **2.02 s** |
+| **HIXL one-sided READ, two processes, owner passive** | **19.5** | **1.38 s** |
 
 Against **119.8 s**, which is what the baseline FFN 2->1 resize spends
 loading those same weights from the checkpoint -- 86% of its 138.9 s window.
 Every figure here is more than fifty times faster than the disk.
+
+The last row is the one that changed the argument, and it arrived last: a true
+one-sided read, where the owner registers memory and then **does not
+participate**, is not only possible here but **faster than our RPC path and at
+the raw-copy ceiling** -- 27 GiB in 1.38 s against the mover's 2.02 s, every
+byte compared. See section 1.
 
 The 8-expert runs are kept in `results/` because the comparison with them is
 the most interesting thing in the table:
@@ -128,11 +137,13 @@ larger table.
 
 ## What does not port, and why
 
-### 1. One-sided reads are unavailable to us -- a testbed limit, not an Ascend one
+### 1. One-sided reads: available after all, and faster than the RPC we built
 
-**Stated precisely, because an earlier draft of this file overclaimed it.**
-Ascend *does* have one-sided transfer, and it is present in the stack we are
-running. CANN 9.3.0.P253 on this box ships **HIXL** (`libcann_hixl.so`,
+**This section was wrong twice and is now measured.** It first said Ascend has
+no one-sided reads. It then said the capability exists but our container cannot
+reach it. Both were inferences; the third version is a run. Ascend *does* have
+one-sided transfer, it is present in the stack we are running, **and it works
+here with no fabric configuration at all.** CANN 9.3.0.P253 on this box ships **HIXL** (`libcann_hixl.so`,
 `include/hixl/hixl.h`, a Python binding) and the **ADXL** engine headers, and
 the primitive is first-class rather than implied. `include/hixl/hixl_types.h:61`:
 
@@ -155,20 +166,52 @@ which is this chip, and describes "HCCL one-sided connections" created lazily
 with a one-sided listen port. So the capability exists on this hardware
 generation and is shipped in the CANN we are running.
 
-What is missing is the **fabric configuration**: `/etc/hccn.conf` and
-`hccn_tool` are both absent from this rented container, so the device RoCE NICs
-have no addresses and the A2 direct-transmission path documented for that series
-(`HCCL_IF_IP`, `HCCL_SOCKET_IFNAME`, `HCCL_INTRA_ROCE_ENABLE=1`) cannot be
-brought up. `mooncake-transfer-engine-npu` 0.3.14.post1 is installed and
-unusable for the same reason.
+**And it runs on this box with no device NIC at all, which is the part nobody
+expected.** This container has no `/etc/hccn.conf`, no `hccn_tool`, only `eth0`
+and `lo` in `/sys/class/net`, and `npu-smi info -t ip -i 0` answers "This device
+does not support querying ip" -- so the A2 direct-transmission path documented
+for this series (`HCCL_IF_IP`, `HCCL_SOCKET_IFNAME`,
+`HCCL_INTRA_ROCE_ENABLE=1`) cannot be brought up, and
+`mooncake-transfer-engine-npu` 0.3.14.post1 is installed and unusable. The
+reason that turns out not to matter is in `hixl.h:40`: **a HIXL engine is named
+by a host address**, `host_ip:host_port` or `host_ip`, with the RDMA settings as
+*options* rather than prerequisites, and `MemType` offering `MEM_DEVICE`.
 
-The second half of the gap is ConneX's own, and it is not about this box:
-`connex-rs` is Rust over UCX with RDMA and GPUDirect, and has **no Ascend
-backend**. Reaching HIXL from ConneX means writing one -- real work nobody has
-done, not a one-line transport swap.
+`hixl_probe/` tests exactly that, in the shape a one-sided read has to have. The
+owner initializes on `127.0.0.1:40291` so it listens, fills a device buffer with
+a known pattern, registers it `MEM_DEVICE` with `local_only = false`, publishes
+its device pointer, and **then does nothing** -- a read that needed the owner to
+act would not be one-sided. The reader initializes on `127.0.0.1`, connects,
+registers its own device buffer and issues
+`TransferSync(remote, READ, {local_addr, remote_addr, len})`. On cards 6 and 7:
 
-So what is left to us is HCCL's collective API, which offers no remote memory
-access of its own. So
+```
+capability CLIENT_SERVER_COMM=1 AUTO_CONNECT=1
+Connect -> 0 (SUCCESS)
+READ iter 0: 1.3872 s, 19.46 GiB/s
+VERIFY PASS: 0 mismatched bytes of 28991029248
+READ iter 1: 1.3845 s, 19.50 GiB/s
+```
+
+**27 GiB -- one FFN rank's 64 experts -- read one-sidedly in 1.38 s, every byte
+compared against the owner's pattern.** That is faster than our RPC mover's
+2.02 s and sits at the raw `copy_` ceiling of 19.5 GiB/s, which says the
+one-sided path costs nothing over a local device-to-device copy. A 452 MiB
+single-expert read measured the same rate (19.44 GiB/s), so it is not a
+large-transfer artefact.
+
+**What that leaves, stated as the two things it actually is.** First, the gap is
+now entirely ConneX's: `connex-rs` is Rust over UCX with RDMA and GPUDirect and
+has **no Ascend backend**, so reaching HIXL from ConneX means writing one. That
+is real work, but the probe is 234 lines and the existence proof is done.
+Second, **the probe is same-host**: both processes are on one node, which is the
+AFD case here, where FFN ranks are processes on one box. A *cross-node*
+one-sided read would need the device NICs this container does not have, so
+nothing here shows that a multi-node failover works, and the write-up should not
+imply it.
+
+Our own `HCCLReadTransport` predates this result, and it is kept because it is
+what the measurements in this file were taken with:
 `HCCLReadTransport` implements a "read" as an RPC: the reader asks the owner
 for a byte range over ZeroMQ and the owner answers with `dist.send` while the
 reader posts `dist.recv`. The bytes cross the same fabric, and for a
@@ -179,24 +222,23 @@ It is not sufficient for the reason ConneX is one-sided. Its own design notes
 say a dead owner must surface as an error within a timeout instead of a hang,
 which is what lets a transfer finish for the survivors and what lets a reader
 pull state out of a peer that is already failing. An RPC-served read needs
-the owner alive, scheduled and cooperating.
+the owner alive, scheduled and cooperating -- and now we know that is a property
+of **our transport**, not of the hardware, because the HIXL path above asks
+nothing of the owner once its memory is registered.
 
-**This is the gap that survives the port -- scoped to what we can actually
-show.** On *our testbed*, experts can be pulled from a rank that is *leaving*
-but not from one that has *failed*: ConneX's elasticity survives, its failover
-does not, planned resize becomes cheap and failure recovery still reads the
-checkpoint. The mechanism behind that is an RPC-served read needing a live,
-scheduled owner -- not an architectural absence of remote memory access on
-Ascend, which the paragraphs above show would be wrong.
+**So the gap that survives the port is a software one, and it is ConneX's.**
+With the transport as shipped in this directory, experts can be pulled from a
+rank that is *leaving* but not from one that has *failed*, because an RPC needs
+a live owner. With HIXL underneath instead, the owner does not participate, so
+that restriction goes -- and the paper should say that the limitation is
+**ConneX having no Ascend backend for its read path**, not anything about the
+accelerator or the fabric.
 
-The claim the paper can make without a one-sided deployment to measure is
-therefore the narrower one: **the read path ConneX's failover rests on has no
-Ascend implementation today, and the fabric it would run over is not
-configurable in a rented container** -- so a port that keeps elasticity and
-loses failover is what a practitioner gets now. Settling whether HIXL closes it
-needs a box with `hccn.conf` and configured device IPs, which this is not. If we
-get one, that is a measurement; until then the write-up says testbed, not
-architecture.
+Two honest residuals. The HIXL path is **measured but not integrated**: nothing
+in `expert_store_npu.py` uses it yet, so "2.02 s" remains the number for the
+working port and "1.38 s" is the number for the transport underneath it. And it
+is **same-host only** here, which covers AFD's FFN ranks but says nothing about
+failover across nodes, where the missing device NICs would matter again.
 
 ### 2. The shrink handover cannot be expressed in upstream's API at all
 
@@ -575,13 +617,14 @@ So the honest summary for the venue is two-sided, and both sides are results:
   window on real hardware -- measured, bytes verified, with its own
   controller driving the move.
 * **Negative, and precise:** it cannot bring its failure-time guarantees
-  with it, because the one-sided read its design rests on has no Ascend
-  implementation -- ConneX's own data plane has no Ascend backend, and the
-  fabric CANN's HIXL would use is not configured in a rented container.
-  Planned resize gets cheap; failure recovery still reads the checkpoint.
-  State this as a limitation of the port and the testbed, **not** of the
-  accelerator: HIXL and ADXL ship in the CANN we run, so a box with
-  `hccn.conf` and device IPs could settle it, and this one cannot.
+  with it as shipped, because **ConneX's data plane has no Ascend backend** --
+  `connex-rs` is UCX/RDMA/GPUDirect -- so our port serves reads by RPC, which
+  needs a live owner. Planned resize gets cheap; failure recovery still reads
+  the checkpoint. State that as a limitation of **ConneX's port**, not of the
+  accelerator: CANN's HIXL does a real one-sided READ on this box, measured at
+  **19.50 GiB/s with 27 GiB verified** and with no device NIC configured at
+  all, so the capability the design rests on is there and unclaimed. The
+  residual is that it is unintegrated, and same-host only here.
   Everything else that blocked a resize on this stack turned out to be
   software state in the serving framework, not the network.
 
@@ -592,7 +635,14 @@ Written against ConneX `d334cf7` (Dec 2026) and read against vllm-ascend's
 and 7 on 2026-12-29 with the pinned torch 2.10.0 / torch_npu 2.10.0.post7 /
 CANN 9.3 stack. `reshard_check.py` is the CPU dry run of the handover and needs no NPU.
 
-Not yet done: binding `store_from_moe_layers` and `reshard_fetch` to a live
+Not yet done: a HIXL-backed transport. `hixl_probe/` shows the primitive works
+and beats the RPC path (1.38 s against 2.02 s for 27 GiB), but nothing in
+`npu_transport.py` calls it yet, so every measurement in this file was taken
+over the RPC transport. That is the highest-value next piece of work here, and
+it is a `register / connect / TransferSync(READ)` wrapper behind the same
+`read_many` surface the store already uses.
+
+Also not yet done: binding `store_from_moe_layers` and `reshard_fetch` to a live
 `AFDQwen3MoeForCausalLM` inside a running deployment. `prepare_layer` is
 where that binding goes -- the real caller has to point the model's own
 expert parameters at the new storage, which nothing in here can do for it.
