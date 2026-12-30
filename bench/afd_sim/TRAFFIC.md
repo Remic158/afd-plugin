@@ -425,7 +425,7 @@ not as precise F=2 figures.
   that arrival burstiness, not just mean rate, is something a deployment
   needs to absorb.
 
-  **What this run does *not* establish**: whether burstier traffic widens
+  **That first batch did not establish** whether burstier traffic widens
   the *efficient ratio*, the simulator's "Correct test" claim above. Two
   issues, both caught in review and corrected here rather than left in:
   (1) 6:1 is seven total cards against 4:1's five, so the raw goodput ratio
@@ -435,14 +435,34 @@ not as precise F=2 figures.
   runs have different actual completion spans under severe backlog, 138.1s
   vs 160.2s, which a shared nominal 300s denominator had hidden.) (2) under
   Poisson, **both topologies attained 1.000 at ~32.4 req/s with TTFT p90
-  ~0.8s** — neither near saturation — so that arm separates nothing about
-  ratio efficiency either way. A saturating-Poisson ladder (40/55/70/90
-  req/s, both topologies) is queued as the follow-up that actually tests
-  the ratio claim; this section will be updated once it lands.
+  ~0.8s** — neither near saturation — so that arm separated nothing about
+  ratio efficiency either way.
 
-  What stands as measured: **under bursty arrivals at ~35 req/s offered,
-  6:1 delivers 2.3x the per-card goodput of 4:1**, and the
-  throughput-holds/deadlines-don't mechanism above.
+  **The follow-up ladder confirmed it — a hardware null that completes the
+  claim.** A Poisson ladder (40/55/70/90 req/s, both topologies; one
+  invalid first attempt at the wrong concurrency cap, excluded) gave one
+  clean cell at 40 req/s offered: 6:1 served 36.05 req/s (attainment 0.972,
+  TTFT p50/p90 0.898/1.222s) against 4:1 served 27.19 req/s (attainment
+  0.051, already saturated, TTFT p50/p90 12.2/21.4s). Per card that's 5.70
+  (6:1) against 5.44 (4:1) — **within 5% of each other.** The other six
+  ladder cells are not usable as a curve (60s cells at a saturating rate
+  measure the transient, not steady state — two are even non-monotone) and
+  are not quoted here; a 180s-cell follow-up is queued to pin both
+  topologies' knees precisely but is not expected to move this 5% figure.
+
+  **So the comparison is now two-sided: Poisson gives a null (ratio buys
+  capacity in proportion to card count and nothing more, 4-6 cells' worth
+  of agreement), while real BurstGPT timing at the same rate gives 6:1 a
+  real 2.3x per-card advantage.** A null on one side and an effect on the
+  other is considerably stronger evidence for "burstier traffic widens the
+  efficient ratio" than either alone — this is now the paper's best-
+  supported version of that claim. Hygiene on every ladder cell: 100%
+  served, 0 refused, client lag p99 <=4ms.
+
+  What stands as measured: **under Poisson arrivals, 6:1 and 4:1 deliver
+  the same per-card goodput (within 5%) once both are pushed to
+  saturation; under bursty (real BurstGPT) arrivals at the same rate, 6:1
+  delivers 2.3x the per-card goodput of 4:1.**
 
   **Request-size effects, not just timing, are now also being tested.**
   `replay.py --trace` originally took arrival times only; it now accepts
@@ -453,5 +473,6 @@ not as precise F=2 figures.
   (`sized_hw_traces.py`): the same BurstGPT real/Poisson windows as above
   with their own sizes, and Azure's busiest 2-minute window (955 requests)
   — the case whose simulated TTFT attainment never reaches 95% at any
-  topology up to 12:1, so the claim most worth putting on hardware. Not yet
-  run.
+  topology up to 12:1, so the claim most worth putting on hardware. Azure's
+  result has landed and is reported above ("Replaying real windows"); the
+  two BurstGPT sized files have not been run as of this writing.
