@@ -14,6 +14,9 @@ case "$SOC_VERSION" in
   950|ascend950*|Ascend950*)
     SOC_ARG="ascend950"
     ;;
+  910b|ascend910b*|Ascend910[Bb]*)
+    SOC_ARG="ascend910b2"
+    ;;
   *)
     echo "AFD A2E/E2A custom ACLNN ops are currently built only for Ascend 910C/950; got ${SOC_VERSION}."
     exit 0
