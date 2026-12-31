@@ -46,7 +46,12 @@ RUN python -m pip install --no-cache-dir cmake ninja setuptools-scm pybind11 whe
         "torch==${TORCH_VERSION}" "torch-npu==${TORCH_NPU_VERSION}" \
         "torchvision==${TORCHVISION_VERSION}"
 
-RUN git init vllm && git -C vllm fetch --depth=1 https://github.com/vllm-project/vllm.git "${VLLM_COMMIT}" \
+# GitHub ARM runners have the toolkit but no host driver. Append CANN's
+# link-time libraries only in build commands, never in the runtime ENV.
+ARG CANN_DEVLIB=/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/devlib
+RUN test -r "${CANN_DEVLIB}/libascend_hal.so" \
+    && export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${CANN_DEVLIB}" \
+    && git init vllm && git -C vllm fetch --depth=1 https://github.com/vllm-project/vllm.git "${VLLM_COMMIT}" \
     && git -C vllm checkout --detach FETCH_HEAD \
     && test "$(git -C vllm rev-parse HEAD)" = "${VLLM_COMMIT}" \
     && VLLM_VERSION_OVERRIDE=0.32.0+empty VLLM_TARGET_DEVICE=empty \
@@ -55,16 +60,24 @@ RUN git init vllm && git -C vllm fetch --depth=1 https://github.com/vllm-project
 RUN git init vllm-ascend && git -C vllm-ascend fetch --depth=1 https://github.com/vllm-project/vllm-ascend.git "${VLLM_ASCEND_COMMIT}" \
     && git -C vllm-ascend checkout --detach FETCH_HEAD \
     && test "$(git -C vllm-ascend rev-parse HEAD)" = "${VLLM_ASCEND_COMMIT}" \
+    && catlass=vllm-ascend/csrc/third_party/catlass \
+    && pin=$(git config -f vllm-ascend/.gitmodules --get submodule.csrc/third_party/catlass.commit) \
+    && git init "$catlass" \
+    && git -C "$catlass" fetch --depth=1 https://github.com/hicann/catlass.git "$pin" \
+    && git -C "$catlass" checkout --detach FETCH_HEAD \
+    && test "$(git -C "$catlass" rev-parse HEAD)" = "$pin" \
     && source /usr/local/Ascend/ascend-toolkit/set_env.sh \
+    && export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${CANN_DEVLIB}" \
     && python -m pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/afd/vllm-ascend
 
 COPY . /opt/afd/afd-plugin
 WORKDIR /opt/afd/afd-plugin
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh \
+    && export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${CANN_DEVLIB}" \
     && AFD_BUILD_ASCEND_OPS=1 python -m pip install --no-cache-dir --no-deps --no-build-isolation -e .
 
 ENV PYTHONPATH="/opt/afd/vllm:/opt/afd/vllm-ascend:/opt/afd/afd-plugin:${PYTHONPATH}"
-RUN python - <<'PY'
+RUN LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${CANN_DEVLIB}" python - <<'PY'
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
