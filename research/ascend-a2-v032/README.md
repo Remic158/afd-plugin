@@ -29,6 +29,20 @@ The [Ascend Dockerfile](docker/Dockerfile.ascend) uses this directory as
 its build context. Use eager execution for resize experiments. Live graph
 resize failed on the original test host. ConneX remains a separate experiment.
 
+To test the image on GitHub, open **Actions → Ascend A2 image → Run workflow**
+and leave **Publish** unchecked. The ARM64 runner builds the image and checks
+operator registration. A test run discards the image. Publishing tags it as
+`ghcr.io/<owner>/afd-plugin:ascend-a2-<12-character-commit>`.
+Mount model weights at `/models` and run inference on an Ascend host to verify
+hardware execution.
+
+To keep an image locally, run this from the repository root on ARM64.
+
+```bash
+cd research/ascend-a2-v032
+docker build -f docker/Dockerfile.ascend -t afd-plugin:a2 .
+```
+
 Additional references for this version include the [GPU kernels](csrc/gpu/README.md),
 [P2P launch recipes](recipe/gpu/P2pNcclAFDConnector/README.md) and
 [operator tests](tests/e2e/operators/README.md).
