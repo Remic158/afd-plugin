@@ -25,7 +25,9 @@ modifying the vLLM source tree.
 
 The default plugin targets vLLM 0.36.0. The [MC2 and elastic scaling
 plugin](research/ascend-a2-v032/README.md) uses vLLM 0.32.0 in a separate
-environment. See the [ConneX measurements](tools/connex_ascend/README.md)
+environment. The [AFD ratio simulator](research/ascend-a2-v032/bench/afd_sim/README.md)
+uses the same benchmark analyzer to compare simulated and measured runs.
+See the [ConneX measurements](tools/connex_ascend/README.md)
 and [HIXL read probe](tools/connex_ascend/hixl_probe/README.md) for
 same-host expert transfer experiments.
 
