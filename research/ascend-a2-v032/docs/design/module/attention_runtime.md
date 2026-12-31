@@ -1,0 +1,394 @@
+---
+title: Attention runtime
+kind: module
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+primary_code_paths:
+  - "afd_plugin/v1/worker/attention_metadata.py"
+  - "afd_plugin/v1/worker/attention_model_runner_v2.py"
+  - "afd_plugin/v1/worker/attention_worker.py"
+  - "afd_plugin/v1/worker/ubatch_wrapper.py"
+  - "afd_plugin/v1/worker/npu/attention_model_runner_v2.py"
+  - "afd_plugin/v1/worker/npu/attention_worker.py"
+  - "afd_plugin/v1/worker/npu/dspark_speculator.py"
+related_code_paths:
+  - "afd_plugin/connectors/**"
+  - "afd_plugin/model_executor/**"
+  - "afd_plugin/v1/worker/npu/{ubatch_runner,mla_graph}.py"
+depends_on:
+  - "plugin_boundary.md"
+  - "connector_contracts.md"
+  - "model_integration.md"
+  - "execution_platforms.md"
+  - "compatibility_and_patches.md"
+validation_paths:
+  - "tests/unit/v1/worker/test_attention_model_runner.py"
+  - "tests/unit/v1/worker/test_model_runner_v2.py"
+  - "tests/unit/v1/worker/test_npu_runtime.py"
+  - "tests/unit/v1/worker/test_npu_model_runner_v2.py"
+  - "tests/unit/v1/worker/npu/test_ubatch_runner.py"
+  - "tests/unit/v1/worker/npu/test_attention_model_runner_v2.py"
+  - "tests/unit/model_executor/test_async_cam_dbo.py"
+  - "tests/npu/test_mrv2_dbo.py"
+  - "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py"
+  - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
+  - "tests/e2e/accuracy/**"
+  - "tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py"
+upstream_refs:
+  - "GPU: vLLM 0.32.0 5df63a7203cdb9328d824a27b682e77c7b9928be"
+  - "NPU target: vLLM 0.32.0 5df63a7203cdb9328d824a27b682e77c7b9928be"
+  - "vLLM vllm.v1.worker.gpu_worker.Worker"
+  - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner"
+  - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker (tested environment evidence only)"
+  - "vLLM-Ascend vllm_ascend.worker.model_runner_v1.NPUModelRunner (tested environment evidence only)"
+  - "vLLM-Ascend vllm_ascend.worker.v2.model_runner.NPUModelRunner at bd42eea0"
+verified_platform_refs:
+  - "CUDA paths marked gpu in tests/e2e"
+  - "CUDA ModelRunnerV2 DP2/TP2 eager and graph scenarios in tests/e2e"
+  - "Ascend E2E environment recorded in the installation and NPU guides"
+related_issues:
+  - "#86"
+  - "#88"
+  - "#105"
+  - "#129"
+last_reviewed: 2026-11-09
+---
+
+# Attention runtime
+
+## Purpose and boundary
+
+This document is the primary design for Attention-side request and lifecycle
+orchestration. Attention owns the external API request, vLLM scheduler
+execution, KV cache, sampling/output path, AFD metadata installation, and the
+handoff to FFN. Backend graph, stream, profiler, native-op, and build
+mechanisms belong to [execution platforms](execution_platforms.md). Connector
+wire semantics and process-group ownership belong to
+[connector contracts](connector_contracts.md).
+
+## Ownership and dependency direction
+
+Attention consumes plugin configuration, connector transport, model-side AFD
+execution, platform mechanisms, and upstream compatibility. Connector and
+model modules must not depend on the Attention worker implementation.
+
+## Runtime selection
+
+AFD does not add an AFD-specific CLI flag. Configuration is read from vLLM
+`additional_config["afd"]`, and config normalization selects the role-specific
+worker for the active platform when `worker_cls="auto"`.
+
+| Platform | Worker | Model runner | Current connectors |
+| --- | --- | --- | --- |
+| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `AFDAttentionModelRunnerV2` (native V2 only) | `P2pNcclAFDConnector` |
+| NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `AFDNPUAttentionModelRunnerV2` (native V2 only) | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector` |
+
+CUDA launch shape:
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /path/to/model \
+  --additional-config '{"afd":{"role":"attention","connector":"P2pNcclAFDConnector","host":"127.0.0.1","port":1239,"num_attention_ranks":1,"num_ffn_ranks":1}}'
+```
+
+Ascend launch shape:
+
+```bash
+VLLM_PLUGINS=ascend,afd VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /path/to/model \
+  --additional-config '{"afd":{"role":"attention","connector":"CAMP2pAFDConnector","host":"127.0.0.1","port":1239,"num_attention_ranks":1,"num_ffn_ranks":1}}'
+```
+
+Operational connector options and complete launch recipes remain in the
+[NCCL P2P](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md),
+[CAM P2P](../../npu/CAM_P2P_CONNECTOR_USER_GUIDE.md), and
+[CAM async](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md) guides. Requests are
+sent only to the Attention API process.
+
+## Initialization and ownership
+
+The common Attention initialization sequence is:
+
+```text
+vLLM worker construction
+  -> validate AFD config, role, connector, and selected worker class
+  -> require and validate native ModelRunnerV2 on CUDA or Ascend
+  -> initialize the matching upstream device worker
+  -> construct the AFD Attention model runner
+  -> derive the role-local AFD rank from DP/TP ranks when needed
+  -> create the configured connector (no communication resources yet)
+  -> load the role-aware model
+  -> initialize the connector (collective rendezvous with FFN ranks)
+```
+
+The connector rendezvous is deferred to the end of Attention `load_model()`,
+after backend-specific model setup, so Attention and FFN weight loading
+overlap across roles. FFN initializes its connector later from
+`initialize_from_config()`; the cross-role rendezvous completes before
+Attention memory profiling or the first model forward.
+
+The worker retains upstream ownership of device/distributed initialization,
+model loading entry points, KV-cache allocation, memory profiling, request
+execution, sleep/wake, and normal output handling. The model runner owns its
+connector, AFD profiler, pending request metadata, and graph/ubatch
+coordination state. It closes the connector and profiler during shutdown.
+
+CUDA overrides the native `Worker._make_model_runner()` factory to construct
+`AFDAttentionModelRunnerV2` and requires the upstream `use_v2_model_runner`
+setting; there is no GPU V1 fallback. NPU applies the
+AFD-scoped vLLM-Ascend patches, fixes the all-to-all backend when required, initializes
+the vLLM workspace manager, and directly constructs the NPU V2 runner. Their exact inheritance and device mechanisms are specified in
+[execution platforms](execution_platforms.md).
+
+## ModelRunnerV2 boundary
+
+ModelRunnerV2 is an upstream runtime selection, not an AFD configuration key.
+On Attention, the V2 runners are thin subclasses of the native CUDA or Ascend
+runner: native V2 retains request state, input preparation, Attention/KV
+execution, sampling, and output ownership. `AFDMetadataProviderMixin` adds the
+connector-facing sidecar, DP control payload, transaction IDs, and capture
+metadata without porting V1 execution methods.
+
+On Ascend, native V2 KV maintenance may create a context with neither
+Attention metadata nor a batch descriptor. With KV transfer configured, the
+AFD metadata installer leaves this control-only context unchanged and publishes
+no A/F transaction. Real compute, dummy and ubatch contexts retain their native
+descriptor and metadata requirements. The CPU regression lives in
+[`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py).
+
+Both platforms require V2. The paired deployment constraints are:
+
+| Constraint | CUDA V2 | Ascend V2 synchronous | Ascend V2 Async CAM |
+| --- | --- | --- | --- |
+| Connector | Synchronous `P2pNcclAFDConnector` or `DeepEPM2NAFDConnector` | Synchronous `CAMP2pAFDConnector` | `CAMAsyncAFDConnector`; `async_dp=true` |
+| Gate placement | P2P: model-specific, Qwen requires `false`; DeepEP M2N: `true` | `compute_gate_on_attention=false` | `compute_gate_on_attention=true` |
+| Parallelism | PP=PCP=DCP=1; configured role ranks equal DP x TP; static EP enabled | Same | Same; `attn_ranks_per_dp` equals Attention TP |
+| Excluded features | Elastic EP, EPLB, sequence-parallel MoE, and compile SP | Elastic EP and EPLB; model-specific SP restrictions | Elastic EP, EPLB, native draft models/MTP except DSV4 DSpark, finegrained TP, and explicit shared-expert DP |
+| Sequence parallelism | Unsupported | Model-specific; synchronous DeepSeek-V2/V3 SP is rejected | Attention-local FlashComm1/SP supported; disabled on FFN; no PCP/DCP |
+| Native DBO | Exactly two microbatches, Attention DP1 or DP > 1 | Eager or graph; exactly two microbatches, Attention DP > 1 | Eager only; exactly two microbatches at Attention DP1 or DP > 1 |
+| Graph execution | Eager or `FULL_DECODE_ONLY` | Eager, `FULL`, or `FULL_DECODE_ONLY`; plain MLA graph DBO requires `FULL_DECODE_ONLY` | Eager Attention; independent FFN also supports the narrow W4A8/W8A8 FULL contract |
+| Model | Registered AFD architecture; DeepEP M2N is limited to Qwen3 MoE or DeepSeek-V2 | Registered AFD architecture | DeepSeek-V4 with layered W4A8/W8A8 FFN experts and `dynamicQuant=1` |
+
+Both roles validate the paired V2 topology, but only Attention uses the native
+V2 model runner. FFN remains connector-driven and uses its existing AFD runner
+surface. Qwen3.5/3.6 GDN DBO is unsupported; native hybrid/multimodal
+DBO validation applies. Qwen3 MoE DBO remains supported. See the
+[runtime matrix](../../support.md#tested-runtime-matrix) for tested
+configurations and known shutdown limitations.
+The generic V2 E2E harness remains CUDA-only.
+
+For Ascend V2 Async CAM, the supported contract and launch settings are in the
+[CAM async guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
+V2 Async CAM model and SP topology qualification requires dedicated device tests.
+
+## Request and forward flow
+
+```text
+OpenAI request
+  -> vLLM scheduler and Attention worker
+  -> AFD Attention model runner builds native attention inputs/metadata
+  -> install plugin-owned AFD metadata in ForwardContext
+  -> optionally send an AFD control payload to FFN
+  -> role-aware model executes one Attention layer
+  -> model sends Attention output through the connector
+  -> FFN computes and returns its output
+  -> model continues with the returned hidden states
+  -> native vLLM sampling and output path
+```
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Scheduler as vLLM scheduler
+    participant Attention as Attention worker/runner
+    participant Model as Role-aware model
+    participant ControlPlane as Optional AFDControlPlane
+    participant Connector
+    participant FFN as FFN daemon/runner
+
+    Client->>Scheduler: API request
+    Scheduler->>Attention: Scheduled batch
+    Attention->>Attention: Build native and AFD metadata
+    opt connector.control_plane is not None
+        Attention->>ControlPlane: AFDControlPayload
+        ControlPlane->>FFN: Stage shapes and graph flags
+    end
+    Attention->>Model: Forward with afd_metadata
+    loop Each split layer and stage
+        Model->>Connector: Attention output and transfer metadata
+        Connector->>FFN: FFN work
+        FFN->>FFN: Role-aware FFN compute
+        FFN->>Connector: FFN result
+        Connector-->>Model: Matching hidden states
+    end
+    Model-->>Attention: Final hidden states
+    Attention-->>Scheduler: Sampling/output data
+    Scheduler-->>Client: Response
+```
+
+Attention remains request-driven even when the selected connector makes FFN
+connector-driven. Idle DP ranks use the upstream dummy-batch path; the CUDA
+runner installs AFD metadata lazily for that path because native dummy
+execution bypasses `_model_forward()`.
+
+## Forward-context metadata
+
+The canonical metadata location on both CUDA and Ascend is:
+
+```python
+forward_context.additional_kwargs["afd_metadata"]
+```
+
+The installed object is `AFDForwardContextMetadata`. For the current model
+path it carries stage token/request starts, padded and unpadded token lengths,
+stage count/index, a transaction id, and the connector reference consumed by
+plugin-owned model code. These fields describe the current implementation;
+the open metadata issues prevent the object shape and live connector reference
+from becoming a long-term API.
+
+The runner temporarily installs a provider at the native `ForwardContext`
+creation seam and attaches the sidecar to the upstream context. The shared
+metadata mixin supplies the single-stage and graph-control behavior.
+
+Ascend V2 Async CAM uses `NPUUBatchRunner` to adapt native DBO child inputs to
+Ascend attention builders. Native slicing, execution threads and output merge
+are reused at DP1 and DP > 1. Each child context carries its real token count
+separately from TP/SP padding and starts with `dp_metadata=None`.
+
+When vLLM does not produce `DPMetadata` for DP size 1, the shared provider
+creates `AFDDPMetadata` from the pending stage token count. DP greater than 1
+requires native DP metadata for synchronous control-plane connectors. Async
+CAM children skip model-side DP coordination; FFN consumes connector work items.
+
+## Control-plane coordination
+
+When `connector.control_plane` is not `None`, the runner sends an
+`AFDControlPayload` through that `AFDControlPlane` before model/data-plane
+transfer. The payload contains a stage-indexed DP metadata map plus
+`is_warmup`, `is_graph_capturing`, `is_graph_replaying`, and `is_profile` flags.
+
+- A non-ubatched request sends stage `0` and uses native or fallback DP
+  metadata.
+- Native ubatching sends one DP metadata item per stage.
+- A padded full-graph request sends metadata for the padded capture token
+  count.
+- An NPU V2 profile forward marks `is_profile` so FFN recreates the matching
+  Ascend profile context and balanced dummy-MoE state.
+- The control plane updates its owning connector's local state before sending
+  the payload.
+
+`P2pNcclAFDConnector` and `CAMP2pAFDConnector` install
+`P2pNcclAFDControlPlane` and `CAMP2pAFDControlPlane`, respectively.
+`CAMAsyncAFDConnector.control_plane` remains `None`, so the Attention runner
+skips DP metadata coordination; CAM dispatch payloads carry the routing and
+token metadata required to drive FFN work.
+
+## Model handoff paths
+
+### Control-plane-driven path
+
+The standard model path iterates layers and stages. After Attention compute,
+the plugin-owned model creates transfer metadata, sends hidden states, and
+receives FFN output before continuing. Role-aware construction loads the
+Attention modules and the shared components required by the vLLM lifecycle,
+without loading FFN expert/MLP components on this role.
+
+### CAM asynchronous path
+
+The documented `CAMAsyncAFDConnector` configuration uses
+`compute_gate_on_attention=true`. Attention computes MoE routing data and sends
+hidden states together with `topk_weights`, `topk_ids`, and optional
+`router_logits`. Native DBO receive hooks reclaim CAM's single window before a
+peer dispatch and let the resumed owner consume its result. Dense layers remain local to the
+Attention model path.
+
+Enable vLLM native DBO with `--enable-dbo` on Attention. It:
+
+- requires `compute_gate_on_attention=true`;
+- uses exactly two native microbatches, including Attention DP1;
+- keeps real token ranges separate from child-local TP/SP padding;
+- runs ordinary model forwards, including dense layers, on native children;
+- coordinates CAM send/receive through native peer receive hooks;
+- merges child outputs through the existing DBO runner;
+- does not synchronize stage eligibility across asynchronous DP replicas;
+- does not support prefill or decode context parallel metadata.
+
+Native DBO owns request/token boundaries. Enable DBO on Attention only; Async FFN rejects native DBO flags and
+continues its receive loop.
+`models/npu/async_cam_layout.py` retains only communication layout
+conversion, and `models/npu/async_cam_dbo.py` supplies the single-window receive
+hook. FlashComm1/SP is Attention-local and
+FFN topology validation is independent. See the CAM async user guide for the
+supported topology and environment matrix.
+
+CAM async requires eager Attention; FFN can use eager or FULL execution.
+Feature limits are recorded in the
+[platform matrix](../../support.md#tested-runtime-matrix).
+
+## Ubatching and graph orchestration
+
+CUDA V2 accepts exactly two native microbatches with Attention DP1 or DP > 1.
+The CUDA-only [V4 compatibility patch](../../../afd_plugin/compat/patches/gpu_deepseek_v4_dbo.py)
+owns aligned, persistent stage inputs, Indexer SM planning and pre-profile
+FlashMLA workspace reservation. The runner retains input buffers until native
+shutdown; Ascend and other models keep native preparation and profiling.
+
+Ascend V2 supports exactly two native microbatches: synchronous CAMP2P
+requires Attention DP > 1 and supports graph DBO, while Async CAM uses eager
+Attention and also supports Attention DP1. Plain MLA graph DBO requires
+`FULL_DECODE_ONLY`.
+
+For full-graph capture, the V2 runner
+wraps native input preparation and publishes one warmup and one capture
+payload per descriptor. CUDA two-stage preparation installs separate AFD
+metadata on both native stage contexts and sends their complete layout before
+eager execution or FULL replay. Single-stage FULL replay publishes its padded
+control shape through an execute-scoped manager hook; two-stage replay reuses
+the control already sent during preparation. All temporary hooks and pending
+metadata state are restored in `finally`.
+
+## Failure and cleanup behavior
+
+Initialization fails early for a missing or role-mismatched AFD config, an
+unsupported connector/feature combination, an implicit or incorrect worker
+class, invalid V2 topology, invalid native ubatch count, or unsupported graph
+mode.
+Missing DP metadata for DP greater than 1 and missing pending metadata for a
+fallback are runtime errors rather than silently guessed shapes.
+
+Connector initialization failures remain visible from the end of model
+loading, before memory profiling. Shutdown stops the platform profiler and
+closes connector-owned resources; closing an uninitialized connector is safe
+and leaves it closeable after partial startup failures. The Ascend runner also
+delegates to upstream shutdown.
+
+## Candidate invariants
+
+The following RFC candidate remains non-normative while this document is
+draft:
+
+- `ROLE-INV-001` (Attention part): Attention owns external requests,
+  scheduler execution, and KV cache.
+
+The canonical metadata location is tracked by `MODEL-INV-001` in
+[model integration](model_integration.md); the long-term metadata payload shape
+is not fixed here.
+
+## Upstream relationship and validation requirements
+
+Changes must be compared with the pinned vLLM worker and model-runner symbols.
+Ascend claims must cite the tested environment and existing NPU
+evidence. Run the role-specific unit tests plus the affected serving, model,
+and accuracy E2E paths. Control-plane, graph, DBO, or async-CAM changes require
+the matching platform and connector tests as well.
+
+## Limitations and open issues
+
+Platform/connector limits and hardware evidence are centralized in
+[support matrix](../../support.md#tested-runtime-matrix).
+
+This document does not decide the runtime refactor, connector metadata
+ownership, or transfer metadata/state shape. See
+[#86](https://github.com/JiusiServe/afd-plugin/issues/86),
+[#88](https://github.com/JiusiServe/afd-plugin/issues/88), and
+[#105](https://github.com/JiusiServe/afd-plugin/issues/105).

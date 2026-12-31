@@ -1,0 +1,426 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Qwen3 MoE AFD model wrapper for CUDA execution.
+
+The wrapper keeps the native vLLM Qwen3 MoE lifecycle and injects a
+role-aware decoder layer through the native ``decoder_layer_type`` hook.
+Attention executes the native Attention, residual, and normalization path;
+FFN executes the complete native dense MLP or MoE block. With the DeepEP M2N
+connector (which requires ``compute_gate_on_attention``), Attention also runs
+the MoE gate and top-k, and FFN runs only the routed experts.
+"""
+
+from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn as nn
+from transformers import Qwen3MoeConfig
+from vllm.config import VllmConfig
+from vllm.model_executor.models import qwen3_moe as native
+from vllm.platforms import current_platform
+
+from afd_plugin.config import (
+    DEEPEP_M2N_CONNECTORS,
+    AFDConfig,
+    parse_afd_config,
+)
+from afd_plugin.model_executor.models.deepseek_v2 import RemoteFFNProxy
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+_ATTENTION_ROLE = frozenset(("attention",))
+_FFN_ROLE = frozenset(("ffn",))
+_BOTH_ROLES = frozenset(("attention", "ffn"))
+
+
+def _is_moe_layer(config: Qwen3MoeConfig, layer_idx: int) -> bool:
+    """Return whether the native Qwen3 schedule selects MoE for one layer."""
+    return (
+        layer_idx not in config.mlp_only_layers
+        and config.num_experts > 0
+        and (layer_idx + 1) % config.decoder_sparse_step == 0
+    )
+
+
+def _routes_on_attention(afd_config: AFDConfig) -> bool:
+    """Whether the DeepEP M2N runner performs gate and top-k on Attention."""
+    return afd_config.connector in DEEPEP_M2N_CONNECTORS
+
+
+def _weight_layer_path(name: str) -> tuple[int, str, tuple[str, ...]] | None:
+    """Return ``(layer index, stage, remainder)`` for a native decoder path."""
+    parts = name.split(".")
+    for marker_idx, part in enumerate(parts[:-2]):
+        if part != "layers":
+            continue
+        try:
+            layer_idx = int(parts[marker_idx + 1])
+        except ValueError:
+            continue
+        return layer_idx, parts[marker_idx + 2], tuple(parts[marker_idx + 3 :])
+    return None
+
+
+def _checkpoint_weight_roles(
+    name: str,
+    *,
+    routes_on_attention: bool = False,
+) -> frozenset[str]:
+    """Classify one native checkpoint path by its AFD execution owner.
+
+    With ``routes_on_attention`` the MoE gate goes to both roles:
+    Attention routes with it, and FFN keeps the native gate parameter that
+    vLLM's strict loader requires but never runs it.
+    """
+    layer_path = _weight_layer_path(name)
+    if layer_path is None:
+        return _BOTH_ROLES
+
+    _layer_idx, stage, remainder = layer_path
+    if stage == "mlp":
+        is_moe_gate = bool(remainder) and remainder[0] == "gate"
+        if is_moe_gate and routes_on_attention:
+            return _BOTH_ROLES
+        return _FFN_ROLE
+    if stage in {"self_attn", "input_layernorm", "post_attention_layernorm"}:
+        return _ATTENTION_ROLE
+    return _BOTH_ROLES
+
+
+def _iter_role_weights(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    role: str,
+    routes_on_attention: bool = False,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Consume a checkpoint iterator once and retain this role's paths."""
+    for name, loaded_weight in weights:
+        if role in _checkpoint_weight_roles(
+            name,
+            routes_on_attention=routes_on_attention,
+        ):
+            yield name, loaded_weight
+
+
+def _validate_supported_config(
+    vllm_config: VllmConfig,
+    afd_config: AFDConfig,
+) -> None:
+    """Reject Qwen3 MoE modes this model does not cover."""
+    parallel_config = vllm_config.parallel_config
+    if not current_platform.is_cuda():
+        # Ascend reaches this model through a gate-on-FFN connector, where the
+        # FFN side runs the native gate and the whole MoE block, so nothing
+        # platform-specific is needed of the model itself. The guard used to
+        # name CUDA alone because nothing else had been tried.
+        if current_platform.device_type != "npu":
+            raise RuntimeError("AFD Qwen3 MoE supports CUDA and Ascend NPU only")
+        if _routes_on_attention(afd_config):
+            # Routing on Attention means a routed-experts connector, and both
+            # of those are DeepEP M2N, which is CUDA-only.
+            raise RuntimeError(
+                "AFD Qwen3 MoE on Ascend NPU requires a gate-on-FFN connector; "
+                f"{afd_config.connector} routes on Attention",
+            )
+    # DeepEP M2N routes on Attention. Its FFN runs only routed experts and
+    # keeps the native gate built but unused.
+    # validate_gpu_model_runner_v2_config requires the Attention-side gate.
+    if afd_config.compute_gate_on_attention and not _routes_on_attention(afd_config):
+        raise RuntimeError(
+            "AFD Qwen3 MoE requires compute_gate_on_attention=false, except "
+            f"with {' or '.join(DEEPEP_M2N_CONNECTORS)}",
+        )
+    if _routes_on_attention(afd_config):
+        text_config = vllm_config.model_config.hf_text_config
+        # The routed FFN runner serves MoE layers only; a dense layer would
+        # have no owner.
+        if not all(
+            _is_moe_layer(text_config, layer_idx)
+            for layer_idx in range(text_config.num_hidden_layers)
+        ):
+            raise RuntimeError(
+                f"AFD Qwen3 MoE with {afd_config.connector} requires every "
+                "layer to be MoE (no mlp_only_layers, decoder_sparse_step=1)",
+            )
+        # Neither the Attention proxy nor the routed FFN runner computes a
+        # shared expert, so its output would be dropped silently. The field is
+        # optional on Qwen3 configs; native vLLM reads it the same way.
+        if getattr(text_config, "shared_expert_intermediate_size", 0) > 0:
+            raise RuntimeError(
+                f"AFD Qwen3 MoE with {afd_config.connector} does not support "
+                "shared experts (shared_expert_intermediate_size > 0)",
+            )
+    if parallel_config.use_sequence_parallel_moe:
+        raise RuntimeError(
+            "AFD Qwen3 MoE does not support sequence-parallel MoE",
+        )
+    if parallel_config.enable_eplb:
+        raise RuntimeError("AFD Qwen3 MoE does not support EPLB")
+    if parallel_config.pipeline_parallel_size != 1:
+        raise RuntimeError("AFD Qwen3 MoE does not support pipeline parallelism")
+    if vllm_config.speculative_config is not None:
+        raise RuntimeError("AFD Qwen3 MoE does not support speculative decoding")
+    if vllm_config.lora_config is not None:
+        raise RuntimeError("AFD Qwen3 MoE does not support LoRA")
+
+
+class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
+    """Qwen3 MoE decoder layer with separable Attention and FFN execution."""
+
+    # Patch reason: native Qwen3 MoE constructs both Attention and FFN modules.
+    # Patch functionality: construct only the large modules owned by the AFD role.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_moe.py
+    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # is_fused_checkpoint_transposed is accepted for upstream signature parity;
+    # AFD never builds the fused-checkpoint MoE path.
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        is_fused_checkpoint_transposed: bool = False,
+        mrope_positions_factor: int = 4,
+    ) -> None:
+        # ### PATCH START: initialize the role-aware layer without native allocation.
+        nn.Module.__init__(self)
+        afd_config = parse_afd_config(vllm_config, validate=False)
+        self.afd_role = afd_config.role
+        # ### PATCH END: initialize the role-aware layer without native allocation.
+
+        config = vllm_config.model_config.hf_text_config
+        cache_config = vllm_config.cache_config
+        quant_config = vllm_config.quant_config
+
+        self.hidden_size = config.hidden_size
+        max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
+        dual_chunk_attention_config = getattr(
+            config,
+            "dual_chunk_attention_config",
+            None,
+        )
+        # ### PATCH START: retain the native layer schedule for AFD role dispatch.
+        layer_idx = native.extract_layer_index(prefix)
+        self.layer_idx = layer_idx
+        self.is_moe_layer = _is_moe_layer(config, layer_idx)
+        # ### PATCH END: retain the native layer schedule for AFD role dispatch.
+
+        # ### PATCH START: allocate only the active role's execution stage.
+        if self.afd_role == "attention":
+            self.self_attn = native.Qwen3MoeAttention(
+                hidden_size=self.hidden_size,
+                num_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                rope_parameters=config.rope_parameters,
+                max_position_embeddings=max_position_embeddings,
+                rms_norm_eps=config.rms_norm_eps,
+                qkv_bias=getattr(config, "attention_bias", False),
+                head_dim=getattr(config, "head_dim", None),
+                cache_config=cache_config,
+                quant_config=quant_config,
+                prefix=f"{prefix}.self_attn",
+                dual_chunk_attention_config=dual_chunk_attention_config,
+                mrope_positions_factor=mrope_positions_factor,
+            )
+            self.mlp = RemoteFFNProxy(layer_idx=layer_idx)
+            if _routes_on_attention(afd_config):
+                # Same gate as native Qwen3MoeSparseMoeBlock (GateLinear, same
+                # arguments), same weight path.
+                self.mlp.gate = native.GateLinear(
+                    config.hidden_size,
+                    config.num_experts,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.mlp.gate",
+                )
+                self.mlp.top_k = int(config.num_experts_per_tok)
+                self.mlp.renormalize = bool(config.norm_topk_prob)
+                # Attention TP peers each dispatch their slice of the tokens.
+                self.mlp.tp_size = vllm_config.parallel_config.tensor_parallel_size
+            self.input_layernorm = native.RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+            )
+            self.post_attention_layernorm = native.RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+            )
+        else:
+            self.self_attn = native.PPMissingLayer()
+            if self.is_moe_layer:
+                self.mlp = native.Qwen3MoeSparseMoeBlock(
+                    vllm_config=vllm_config,
+                    prefix=f"{prefix}.mlp",
+                )
+            else:
+                self.mlp = native.Qwen3MoeMLP(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.intermediate_size,
+                    hidden_act=config.hidden_act,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.mlp",
+                )
+            self.input_layernorm = native.PPMissingLayer()
+            self.post_attention_layernorm = native.PPMissingLayer()
+        # ### PATCH END: allocate only the active role's execution stage.
+
+    def compute_ffn_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Execute this layer's complete native FFN block on the FFN role."""
+        if self.afd_role != "ffn":
+            raise RuntimeError("Qwen3 MoE FFN compute requires the AFD FFN role")
+        return self.mlp(hidden_states)
+
+
+class AFDQwen3MoeModel(native.Qwen3MoeModel):
+    """Native Qwen3 MoE model using role-aware decoder layers."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        afd_config = parse_afd_config(vllm_config, validate=False)
+        _validate_supported_config(vllm_config, afd_config)
+        super().__init__(
+            vllm_config=vllm_config,
+            prefix=prefix,
+            decoder_layer_type=AFDQwen3MoeDecoderLayer,
+        )
+        self.afd_config = afd_config
+        self.afd_role = afd_config.role
+
+    def compute_ffn_output(
+        self,
+        hidden_states: torch.Tensor,
+        layer_idx: int,
+    ) -> torch.Tensor:
+        return self.layers[layer_idx].compute_ffn_output(hidden_states)
+
+    def get_experts_layer_indices(self) -> tuple[int, ...]:
+        return tuple(
+            layer_idx
+            for layer_idx in range(self.config.num_hidden_layers)
+            if _is_moe_layer(self.config, layer_idx)
+        )
+
+    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
+        """FFN only: the vLLM module holding one MoE layer's local experts."""
+        return self.layers[layer_idx].mlp.experts.routed_experts
+
+
+class AFDQwen3MoeForCausalLM(native.Qwen3MoeForCausalLM):
+    """Qwen3 MoE causal LM wrapper for AFD CUDA execution."""
+
+    # Patch reason: native Qwen3MoeForCausalLM has no model-class injection hook.
+    # Patch functionality: construct AFDQwen3MoeModel and retain native lifecycle
+    # and MoE metadata without requiring local experts on the Attention role.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_moe.py
+    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        # ### PATCH START: avoid constructing the full native model first.
+        nn.Module.__init__(self)
+        self.afd_config = parse_afd_config(vllm_config, validate=False)
+        self.afd_role = self.afd_config.role
+        # ### PATCH END: avoid constructing the full native model first.
+        config = vllm_config.model_config.hf_text_config
+        quant_config = vllm_config.quant_config
+        self.config = config
+        self.quant_config = quant_config
+        # Only perform the following mapping when Qwen3MoeMLP exists
+        # ### PATCH START: keep the inherited class mapping immutable.
+        self.packed_modules_mapping: dict[str, list[str]] = dict(
+            self.packed_modules_mapping
+        )
+        # ### PATCH END: keep the inherited class mapping immutable.
+        if getattr(config, "mlp_only_layers", []):
+            self.packed_modules_mapping["gate_up_proj"] = [
+                "gate_proj",
+                "up_proj",
+            ]
+        # ### PATCH START: inject the role-aware model.
+        self.model = AFDQwen3MoeModel(
+            vllm_config=vllm_config,
+            prefix=native.maybe_prefix(prefix, "model"),
+        )
+        # ### PATCH END: inject the role-aware model.
+        self.lm_head = native.ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            quant_config=quant_config,
+            prefix=native.maybe_prefix(prefix, "lm_head"),
+        )
+        if self.config.tie_word_embeddings:
+            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        self.logits_processor = native.LogitsProcessor(config.vocab_size)
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
+        )
+
+        # Set MoE hyperparameters
+
+        self.moe_layers = []
+        example_layer = None
+        for layer in self.model.layers:
+            if isinstance(layer, native.PPMissingLayer):
+                continue
+
+            assert isinstance(layer, native.Qwen3MoeDecoderLayer)
+            if isinstance(layer.mlp, native.Qwen3MoeSparseMoeBlock):
+                example_layer = layer.mlp
+                self.moe_layers.append(layer.mlp.experts)
+
+        # ### PATCH START: Attention owns no local MoE but keeps native metadata.
+        if example_layer is None and self.afd_role == "attention":
+            moe_layer_indices = self.model.get_experts_layer_indices()
+            if not moe_layer_indices:
+                raise RuntimeError("No Qwen3MoE layer found in the model.layers.")
+            self.num_moe_layers = 0
+            self.num_expert_groups = 1
+            self.num_shared_experts = 0
+            self.num_logical_experts = config.num_experts
+            self.num_physical_experts = config.num_experts
+            self.num_local_physical_experts = 0
+            self.num_routed_experts = config.num_experts
+            self.num_redundant_experts = 0
+        elif example_layer is None:
+            raise RuntimeError("No Qwen3MoE layer found in the model.layers.")
+        else:
+            self.num_moe_layers = len(self.moe_layers)
+            self.num_expert_groups = 1
+            self.num_shared_experts = 0
+            self.num_logical_experts = example_layer.n_logical_experts
+            self.num_physical_experts = example_layer.n_physical_experts
+            self.num_local_physical_experts = example_layer.n_local_physical_experts
+            self.num_routed_experts = example_layer.n_routed_experts
+            self.num_redundant_experts = example_layer.n_redundant_experts
+        # ### PATCH END: Attention owns no local MoE but keeps native metadata.
+
+    def compute_ffn_output(
+        self,
+        hidden_states: torch.Tensor,
+        layer_idx: int,
+    ) -> torch.Tensor:
+        return self.model.compute_ffn_output(hidden_states, layer_idx)
+
+    def get_experts_layer_indices(self) -> tuple[int, ...]:
+        return self.model.get_experts_layer_indices()
+
+    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
+        return self.model.get_routed_experts(layer_idx)
+
+    # Patch reason: the native loader would materialize both execution stages
+    # even though each AFD role constructs only one stage's decoder modules.
+    # Patch functionality: retain only role-owned checkpoint paths, then use the
+    # native loader unchanged for mapping, packing, and loaded-parameter results.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_moe.py
+    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # ### PATCH START: filter the checkpoint stream by AFD execution role.
+        role_weights = _iter_role_weights(
+            weights,
+            role=self.afd_role,
+            routes_on_attention=_routes_on_attention(self.afd_config),
+        )
+        # ### PATCH END: filter the checkpoint stream by AFD execution role.
+        return super().load_weights(role_weights)
+
+
+__all__ = ["AFDQwen3MoeForCausalLM"]

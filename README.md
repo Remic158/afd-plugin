@@ -21,6 +21,14 @@ tests for GPU and Ascend NPU deployments.
 The plugin extends vLLM through its general-plugin entry point without
 modifying the vLLM source tree.
 
+## Ascend A2 research
+
+The default plugin targets vLLM 0.36.0. The [MC2 and elastic scaling
+plugin](research/ascend-a2-v032/README.md) uses vLLM 0.32.0 in a separate
+environment. See the [ConneX measurements](tools/connex_ascend/README.md)
+and [HIXL read probe](tools/connex_ascend/hixl_probe/README.md) for
+same-host expert transfer experiments.
+
 ## Architecture
 
 ![afd-plugin architecture](docs/assets/vllm-afd-plugin-architecture.svg)
