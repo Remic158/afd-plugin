@@ -132,3 +132,11 @@ drain really did empty the engine, and harmless to omit.
 4. Unknown fields are ignored by readers, so either side may add one without
    breaking the other. Removing or renaming a field needs a `schema` bump.
 5. The run is identified by `run_id` alone; the filename is a convenience.
+
+## Motivation replay metadata
+
+The optional `trace.prompt_seed` identifies the prompt stream separately
+from the arrival seed. It defaults to the arrival seed. New samples sum
+queue depth and prefix counters across engines and use the maximum GPU
+cache utilization. The runner stores the effective cache mode, counter
+snapshots and validation decisions beside each [run](motivation/README.md).

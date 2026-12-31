@@ -1,5 +1,8 @@
 # Measurement harness
 
+See the [Ascend motivation runner](motivation/README.md) for the cache
+controls, experiment grids, pilot and resume commands.
+
 Everything the elastic-scaling measurements report is derived from run files in
 one schema. `SCHEMA.md` is that schema and is the interface between the load
 generator and the analysis; neither side may change it alone.

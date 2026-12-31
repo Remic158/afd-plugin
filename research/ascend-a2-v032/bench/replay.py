@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Open-loop trace replay against an OpenAI-compatible endpoint.
 
 Writes one JSONL run file in the schema described in SCHEMA.md beside this
@@ -19,13 +22,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import random
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TextIO
 
 try:
     import aiohttp
@@ -38,9 +42,8 @@ SCHEMA = 1
 class Writer:
     """Append-only JSONL writer, flushed per line so a killed run is readable."""
 
-    def __init__(self, path: str) -> None:
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        self._fh = open(path, "w", encoding="utf-8")
+    def __init__(self, stream: TextIO) -> None:
+        self._fh = stream
         self._lock = asyncio.Lock()
 
     async def write(self, record: dict[str, Any]) -> None:
@@ -48,9 +51,6 @@ class Writer:
         async with self._lock:
             self._fh.write(line + "\n")
             self._fh.flush()
-
-    def close(self) -> None:
-        self._fh.close()
 
 
 def parse_topology(text: str) -> dict[str, int]:
@@ -150,11 +150,35 @@ def build_prompt(approx_tokens: int, rng: random.Random) -> str:
     return head + filler
 
 
-WORDS = (
-    "network latency scheduling throughput cluster tensor expert routing cache "
-    "replica kernel pipeline batch token decode prefill attention gateway queue "
-    "bandwidth topology placement migration window drain resume capacity"
-).split()
+WORDS = [
+    "network",
+    "latency",
+    "scheduling",
+    "throughput",
+    "cluster",
+    "tensor",
+    "expert",
+    "routing",
+    "cache",
+    "replica",
+    "kernel",
+    "pipeline",
+    "batch",
+    "token",
+    "decode",
+    "prefill",
+    "attention",
+    "gateway",
+    "queue",
+    "bandwidth",
+    "topology",
+    "placement",
+    "migration",
+    "window",
+    "drain",
+    "resume",
+    "capacity",
+]
 
 
 async def one_request(
@@ -235,7 +259,7 @@ async def one_request(
                         record["output_tokens"] = len(record["token_times"])
                 else:
                     record["error"] = "no tokens received"
-    except asyncio.TimeoutError:
+    except TimeoutError:
         record["status"] = "timeout"
         record["error"] = f"no completion within {args.request_timeout}s"
     except Exception as exc:  # noqa: BLE001 - a dead endpoint is data, not a crash
@@ -335,8 +359,11 @@ async def wait_for_drain(
     while time.monotonic() - started < timeout:
         last = await engine_queue_depth(session, endpoint)
         if last is None:
-            return {"waited_s": round(time.monotonic() - started, 1),
-                    "drained": None, "note": "/metrics unreadable"}
+            return {
+                "waited_s": round(time.monotonic() - started, 1),
+                "drained": None,
+                "note": "/metrics unreadable",
+            }
         if last == 0:
             return {"waited_s": round(time.monotonic() - started, 1), "drained": True}
         await asyncio.sleep(2.0)
@@ -359,6 +386,8 @@ async def sample_metrics(
         "vllm:num_requests_running",
         "vllm:num_requests_waiting",
         "vllm:gpu_cache_usage_perc",
+        "vllm:prefix_cache_hits_total",
+        "vllm:prefix_cache_queries_total",
     )
     while not stop.is_set():
         try:
@@ -373,7 +402,11 @@ async def sample_metrics(
                 name = line.split("{", 1)[0].split(" ", 1)[0]
                 if name in wanted:
                     try:
-                        metrics[name] = float(line.rsplit(" ", 1)[1])
+                        value = float(line.rsplit(" ", 1)[1])
+                        if name == "vllm:gpu_cache_usage_perc":
+                            metrics[name] = max(metrics.get(name, 0.0), value)
+                        else:
+                            metrics[name] = metrics.get(name, 0.0) + value
                     except (IndexError, ValueError):
                         pass
             if metrics:
@@ -386,14 +419,13 @@ async def sample_metrics(
                 )
         except Exception:  # noqa: BLE001 - sampling must never kill a run
             pass
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=interval)
-        except asyncio.TimeoutError:
-            pass
 
 
 async def main_async(args: argparse.Namespace) -> int:
-    rng = random.Random(args.seed)
+    prompt_seed = args.seed if args.prompt_seed is None else args.prompt_seed
+    rng = random.Random(prompt_seed)
     arrivals = (
         load_arrivals(args.trace, args.duration)
         if args.trace
@@ -401,6 +433,16 @@ async def main_async(args: argparse.Namespace) -> int:
     )
     if not arrivals:
         sys.exit("trace produced no arrivals")
+
+    prompts = None
+    if args.prepare_prompts:
+        prompts = [
+            build_prompt(
+                a.prompt_tokens if a.prompt_tokens is not None else args.prompt_tokens,
+                rng,
+            )
+            for a in arrivals
+        ]
 
     drain: dict[str, Any] = {"skipped": True}
     if args.wait_drain > 0:
@@ -413,109 +455,134 @@ async def main_async(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
-    writer = Writer(args.out)
-    t0 = time.monotonic()
-    run_id = args.run_id or os.path.splitext(os.path.basename(args.out))[0]
-    await writer.write(
-        {
-            "type": "run",
-            "schema": SCHEMA,
-            "run_id": run_id,
-            "t0_unix": time.time(),
-            "system": args.system,
-            "topology": parse_topology(args.topology),
-            "model": args.model_path or args.model,
-            "served_model_name": args.model,
-            "endpoint": args.endpoint,
-            "trace": {
-                "name": "file" if args.trace else "poisson",
-                "path": args.trace,
-                "rate_rps": None if args.trace else args.rate,
-                "duration_s": args.duration,
-                "seed": args.seed,
-                "requests": len(arrivals),
-                # The flags, which apply to any arrival the trace left unsized.
-                "prompt_tokens": args.prompt_tokens,
-                "output_tokens": args.output_tokens,
-                # And what the trace itself supplied, so a reader can tell a
-                # real-size replay from a fixed-shape one without re-parsing
-                # every record. A run with sized=0 is a fixed-shape run.
-                "sized_requests": sum(
-                    1 for a in arrivals if a.prompt_tokens is not None
-                ),
-                "prompt_tokens_median": _median(
-                    [a.prompt_tokens for a in arrivals if a.prompt_tokens is not None]
-                ),
-                "output_tokens_median": _median(
-                    [a.output_tokens for a in arrivals if a.output_tokens is not None]
-                ),
-            },
-            "slo": {"ttft_s": args.slo_ttft, "tpot_s": args.slo_tpot},
-            "notes": args.notes,
-            "drain_before_run": drain,
-        }
-    )
+    if args.require_drain and drain.get("drained") is not True:
+        sys.exit(f"Cannot verify empty engine before replay: {drain}")
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as stream:
+        writer = Writer(stream)
+        t0 = time.monotonic()
+        run_id = args.run_id or os.path.splitext(os.path.basename(args.out))[0]
+        await writer.write(
+            {
+                "type": "run",
+                "schema": SCHEMA,
+                "run_id": run_id,
+                "t0_unix": time.time(),
+                "system": args.system,
+                "topology": parse_topology(args.topology),
+                "model": args.model_path or args.model,
+                "served_model_name": args.model,
+                "endpoint": args.endpoint,
+                "trace": {
+                    "name": "file" if args.trace else "poisson",
+                    "path": args.trace,
+                    "rate_rps": None if args.trace else args.rate,
+                    "duration_s": args.duration,
+                    "seed": args.seed,
+                    "prompt_seed": prompt_seed,
+                    "requests": len(arrivals),
+                    # The flags, which apply to any arrival the trace left unsized.
+                    "prompt_tokens": args.prompt_tokens,
+                    "output_tokens": args.output_tokens,
+                    # And what the trace itself supplied, so a reader can tell a
+                    # real-size replay from a fixed-shape one without re-parsing
+                    # every record. A run with sized=0 is a fixed-shape run.
+                    "sized_requests": sum(
+                        1 for a in arrivals if a.prompt_tokens is not None
+                    ),
+                    "prompt_tokens_median": _median(
+                        [
+                            a.prompt_tokens
+                            for a in arrivals
+                            if a.prompt_tokens is not None
+                        ]
+                    ),
+                    "output_tokens_median": _median(
+                        [
+                            a.output_tokens
+                            for a in arrivals
+                            if a.output_tokens is not None
+                        ]
+                    ),
+                },
+                "slo": {"ttft_s": args.slo_ttft, "tpot_s": args.slo_tpot},
+                "notes": args.notes,
+                "drain_before_run": drain,
+            }
+        )
 
-    connector = aiohttp.TCPConnector(limit=0)
-    stop = asyncio.Event()
-    async with aiohttp.ClientSession(connector=connector) as session:
-        tasks: list[asyncio.Task[None]] = []
-        for spec in args.scale or ():
-            role, size, at = parse_scale(spec)
-            tasks.append(
-                asyncio.create_task(fire_scale(session, writer, t0, role, size, at, args))
-            )
-        if args.metrics_interval > 0:
-            tasks.append(
-                asyncio.create_task(
-                    sample_metrics(
-                        session, writer, t0, args.metrics_interval, args.endpoint, stop
+        connector = aiohttp.TCPConnector(limit=0)
+        stop = asyncio.Event()
+        async with aiohttp.ClientSession(connector=connector) as session:
+            tasks: list[asyncio.Task[None]] = []
+            for spec in args.scale or ():
+                role, size, at = parse_scale(spec)
+                tasks.append(
+                    asyncio.create_task(
+                        fire_scale(session, writer, t0, role, size, at, args)
                     )
                 )
-            )
-
-        inflight: list[asyncio.Task[None]] = []
-        worst_lag = 0.0
-        for index, arrival in enumerate(arrivals):
-            t_arrival = arrival.t
-            delay = t_arrival - (time.monotonic() - t0)
-            if delay > 0:
-                await asyncio.sleep(delay)
-            else:
-                worst_lag = max(worst_lag, -delay)
-            prompt = build_prompt(
-                arrival.prompt_tokens
-                if arrival.prompt_tokens is not None
-                else args.prompt_tokens,
-                rng,
-            )
-            inflight.append(
-                asyncio.create_task(
-                    one_request(
-                        session,
-                        writer,
-                        t0,
-                        f"r{index:06d}",
-                        t_arrival,
-                        prompt,
-                        args,
-                        arrival.output_tokens,
+            if args.metrics_interval > 0:
+                tasks.append(
+                    asyncio.create_task(
+                        sample_metrics(
+                            session,
+                            writer,
+                            t0,
+                            args.metrics_interval,
+                            args.endpoint,
+                            stop,
+                        )
                     )
                 )
-            )
-        if worst_lag > 0.05:
+
+            inflight: list[asyncio.Task[None]] = []
+            worst_lag = 0.0
+            for index, arrival in enumerate(arrivals):
+                t_arrival = arrival.t
+                delay = t_arrival - (time.monotonic() - t0)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                else:
+                    worst_lag = max(worst_lag, -delay)
+                prompt = (
+                    prompts[index]
+                    if prompts is not None
+                    else build_prompt(
+                        arrival.prompt_tokens
+                        if arrival.prompt_tokens is not None
+                        else args.prompt_tokens,
+                        rng,
+                    )
+                )
+                inflight.append(
+                    asyncio.create_task(
+                        one_request(
+                            session,
+                            writer,
+                            t0,
+                            f"r{index:06d}",
+                            t_arrival,
+                            prompt,
+                            args,
+                            arrival.output_tokens,
+                        )
+                    )
+                )
+            if worst_lag > 0.05:
+                print(
+                    f"[warn] generator lagged by up to {worst_lag:.3f}s; "
+                    "this run may measure the client, check t_sent - t_arrival",
+                    file=sys.stderr,
+                )
             print(
-                f"[warn] generator fell behind the trace by up to {worst_lag:.3f}s; "
-                "this run may measure the client, check t_sent - t_arrival",
-                file=sys.stderr,
+                f"[replay] all {len(arrivals)} requests sent, draining", file=sys.stderr
             )
-        print(f"[replay] all {len(arrivals)} requests sent, draining", file=sys.stderr)
-        await asyncio.gather(*inflight)
-        # Stop the sampler before waiting on the background tasks: it loops
-        # until this is set, so gathering first deadlocks at the end of a run.
-        stop.set()
-        await asyncio.gather(*tasks)
-    writer.close()
+            await asyncio.gather(*inflight)
+            # Stop the sampler before waiting on the background tasks: it loops
+            # until this is set, so gathering first deadlocks at the end of a run.
+            stop.set()
+            await asyncio.gather(*tasks)
     print(f"[replay] wrote {args.out}", file=sys.stderr)
     return 0
 
@@ -525,28 +592,54 @@ def main() -> int:
     p.add_argument("--endpoint", default="http://127.0.0.1:8000")
     p.add_argument("--model", required=True, help="served model name")
     p.add_argument("--model-path", default=None, help="full model id for the record")
-    p.add_argument("--system", required=True,
-                   choices=["colocated", "pd", "afd", "afd_elastic"])
+    p.add_argument(
+        "--system", required=True, choices=["colocated", "pd", "afd", "afd_elastic"]
+    )
     p.add_argument("--topology", default="", help="e.g. attention=2,ffn=2")
-    p.add_argument("--rate", type=float, default=4.0, help="Poisson arrivals per second")
+    p.add_argument(
+        "--rate", type=float, default=4.0, help="Poisson arrivals per second"
+    )
     p.add_argument("--duration", type=float, default=300.0)
-    p.add_argument("--trace", default=None, help="file of arrival times, overrides --rate")
+    p.add_argument(
+        "--trace", default=None, help="file of arrival times, overrides --rate"
+    )
     p.add_argument("--prompt-tokens", type=int, default=512)
     p.add_argument("--output-tokens", type=int, default=128)
+    p.add_argument(
+        "--prompt-seed", type=int, help="independent prompt stream (defaults to --seed)"
+    )
+    p.add_argument(
+        "--prepare-prompts",
+        action="store_true",
+        help="generate prompts before starting the clock",
+    )
+    p.add_argument(
+        "--require-drain",
+        action="store_true",
+        help="abort if queue depth is unknown or nonzero",
+    )
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--slo-ttft", type=float, default=1.0)
     p.add_argument("--slo-tpot", type=float, default=0.05)
-    p.add_argument("--scale", action="append",
-                   help="resize mid-run, e.g. ffn:1@120 (repeatable)")
+    p.add_argument(
+        "--scale", action="append", help="resize mid-run, e.g. ffn:1@120 (repeatable)"
+    )
     p.add_argument("--drain-timeout", type=int, default=600)
     p.add_argument("--request-timeout", type=float, default=900.0)
     p.add_argument("--metrics-interval", type=float, default=1.0)
-    p.add_argument("--wait-drain", type=float, default=300.0,
-                   help="seconds to wait for the engine to empty before starting; 0 skips")
+    p.add_argument(
+        "--wait-drain",
+        type=float,
+        default=300.0,
+        help="seconds to wait for the engine to empty before starting; 0 skips",
+    )
     p.add_argument("--run-id", default=None)
     p.add_argument("--notes", default="")
-    p.add_argument("--ignore-eos", action="store_true",
-                   help="generate exactly --output-tokens tokens, EOS or not")
+    p.add_argument(
+        "--ignore-eos",
+        action="store_true",
+        help="generate exactly --output-tokens tokens, EOS or not",
+    )
     p.add_argument("--out", required=True)
     args = p.parse_args()
     return asyncio.run(main_async(args))
