@@ -20,6 +20,7 @@ per-card-optimal ratio, kept only as the method lesson.
         --costs costs_postfix.json --burstgpt /path/BurstGPT_1.csv \
         --start 885600 --end 889200 --out shape_sweep.csv
 """
+
 from __future__ import annotations
 
 import argparse
@@ -44,7 +45,7 @@ def sustainable_per_card(costs, template_times, tokens, attention, low=0.1, high
         mid = (low + high) / 2
         factor = mid / base_rate
         times = [t / factor for t in template_times]
-        arrivals = [Arrival(t, p, o) for t, (p, o) in zip(times, tokens)]
+        arrivals = [Arrival(t, p, o) for t, (p, o) in zip(times, tokens, strict=True)]
         dur = times[-1]
         score = score_topology(costs, arrivals, dur, attention)
         if score.attainment >= 0.95:
@@ -65,7 +66,8 @@ def main() -> int:
     p.add_argument("--out", required=True)
     args = p.parse_args()
 
-    costs = CostModel.from_json(open(args.costs, encoding="utf-8").read())
+    with open(args.costs, encoding="utf-8") as source:
+        costs = CostModel.from_json(source.read())
     rows = load_burstgpt(args.burstgpt)
     win = [
         (t - args.start, clip(prompt, 1800), clip(out, 450))
@@ -81,7 +83,9 @@ def main() -> int:
     shapes = {
         "real_timing": real_times,
         "poisson": sorted(poisson_times(n, base_rate, random.Random(args.seed + 1))),
-        "clustered": sorted(clustered_times(n, base_rate, random.Random(args.seed + 2))),
+        "clustered": sorted(
+            clustered_times(n, base_rate, random.Random(args.seed + 2))
+        ),
     }
 
     out_rows = []
@@ -96,14 +100,16 @@ def main() -> int:
                 {
                     "shape": name,
                     "A": a,
-                    "sustainable_rate_rps": round(score.goodput_rps / score.attainment, 3),
+                    "sustainable_rate_rps": round(
+                        score.goodput_rps / score.attainment, 3
+                    ),
                     "attainment": round(score.attainment, 4),
                     "goodput_per_card": round(score.goodput_per_card, 4),
                 }
             )
 
     with open(args.out, "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(out_rows[0].keys()))
+        w = csv.DictWriter(fh, fieldnames=list(out_rows[0]), lineterminator="\n")
         w.writeheader()
         w.writerows(out_rows)
     print(f"wrote {args.out}")

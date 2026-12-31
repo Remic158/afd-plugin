@@ -258,9 +258,7 @@ def separable_parameters(
     free = [n for n in SERIAL_PARAMETERS if n not in (exclude or set())]
     kept: list[str] = []
     rejected: dict[str, dict[str, float]] = {}
-    columns = {
-        n: np.array([serial_features(load)[n] for load in loads]) for n in free
-    }
+    columns = {n: np.array([serial_features(load)[n] for load in loads]) for n in free}
     scale = {n: float(np.abs(c).max()) or 1.0 for n, c in columns.items()}
     columns = {n: c / scale[n] for n, c in columns.items()}
     for name in free:

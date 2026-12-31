@@ -5,6 +5,7 @@
 output_tokens) triples sorted by arrival time. Neither trace is vendored here
 (see traffic/README.md for how to fetch them); point these at your local copy.
 """
+
 from __future__ import annotations
 
 import csv

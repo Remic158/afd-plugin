@@ -22,12 +22,12 @@ A=8 (Poisson) to beyond A=12 (the real trace's own, much burstier, timing).
 Burstiness mostly changes how big the pool must be, not what split is most
 efficient once it is that big. See TRAFFIC.md.
 """
+
 from __future__ import annotations
 
 import argparse
 import csv
 import random
-import statistics
 
 from afd_sim.costs import CostModel
 from afd_sim.serve import Arrival
@@ -45,7 +45,11 @@ def poisson_times(n: int, rate_rps: float, rng: random.Random) -> list[float]:
 
 
 def clustered_times(
-    n: int, rate_rps: float, rng: random.Random, burst_size: int = 40, idle_factor: float = 8.0
+    n: int,
+    rate_rps: float,
+    rng: random.Random,
+    burst_size: int = 40,
+    idle_factor: float = 8.0,
 ) -> list[float]:
     """On/off process: tight bursts of `burst_size` arrivals, then an idle
     gap, sized so the long-run mean rate still matches `rate_rps`."""
@@ -70,12 +74,15 @@ def main() -> int:
     p.add_argument("--burstgpt", required=True)
     p.add_argument("--start", type=float, required=True)
     p.add_argument("--end", type=float, required=True)
-    p.add_argument("--scale", type=float, default=1.0, help="compress gaps by this factor")
+    p.add_argument(
+        "--scale", type=float, default=1.0, help="compress gaps by this factor"
+    )
     p.add_argument("--out", required=True)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
 
-    costs = CostModel.from_json(open(args.costs, encoding="utf-8").read())
+    with open(args.costs, encoding="utf-8") as source:
+        costs = CostModel.from_json(source.read())
     rows = load_burstgpt(args.burstgpt)
     win = [
         (t - args.start, clip(prompt, 1800), clip(out, 450))
@@ -90,8 +97,12 @@ def main() -> int:
 
     conditions = {
         "real_timing": real_times,
-        "poisson_same_rate": poisson_times(len(win), rate, random.Random(args.seed + 1)),
-        "clustered_same_rate": clustered_times(len(win), rate, random.Random(args.seed + 2)),
+        "poisson_same_rate": poisson_times(
+            len(win), rate, random.Random(args.seed + 1)
+        ),
+        "clustered_same_rate": clustered_times(
+            len(win), rate, random.Random(args.seed + 2)
+        ),
     }
 
     out_rows = []
@@ -100,7 +111,10 @@ def main() -> int:
         dur = times[-1] if times else window_s
         shuffled = tokens[:]
         rng.shuffle(shuffled)
-        arrivals = [Arrival(t, prompt, out) for t, (prompt, out) in zip(times, shuffled)]
+        arrivals = [
+            Arrival(t, prompt, out)
+            for t, (prompt, out) in zip(times, shuffled, strict=True)
+        ]
         cv = cv_of_gaps(times)
         for score in sweep_topologies(costs, arrivals, dur, range(1, 13)):
             out_rows.append(
@@ -116,7 +130,7 @@ def main() -> int:
             )
 
     with open(args.out, "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(out_rows[0].keys()))
+        w = csv.DictWriter(fh, fieldnames=list(out_rows[0]), lineterminator="\n")
         w.writeheader()
         w.writerows(out_rows)
     print(f"wrote {args.out}")

@@ -5,6 +5,7 @@
 step-cost model and score it, the same way ratio.py scores Poisson arrivals --
 but here the arrivals are real trace rows, not a distribution.
 """
+
 from __future__ import annotations
 
 import statistics
@@ -24,7 +25,7 @@ def cv_of_gaps(times: list[float]) -> float:
     if len(times) < 3:
         return float("nan")
     ordered = sorted(times)
-    gaps = [b - a for a, b in zip(ordered, ordered[1:]) if b > a]
+    gaps = [b - a for a, b in zip(ordered, ordered[1:], strict=False) if b > a]
     if len(gaps) < 2 or statistics.mean(gaps) <= 0:
         return float("nan")
     return statistics.stdev(gaps) / statistics.mean(gaps)
@@ -85,7 +86,9 @@ def sweep_topologies(
     attention_range: range,
     **kwargs: Any,
 ) -> list[WindowScore]:
-    return [score_topology(costs, arrivals, window_s, a, **kwargs) for a in attention_range]
+    return [
+        score_topology(costs, arrivals, window_s, a, **kwargs) for a in attention_range
+    ]
 
 
 def best_by_attainment(scores: list[WindowScore], target: float = 0.95) -> int | None:

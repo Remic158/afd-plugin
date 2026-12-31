@@ -32,6 +32,7 @@ Writes three files:
     window whose simulated TTFT attainment never reaches 95% at any
     topology up to 12:1 -- the claim most worth confirming on hardware.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -41,21 +42,42 @@ import random
 
 from afd_sim.traffic.loaders import clip, load_azure_conv, load_burstgpt
 
-BURSTGPT_WINDOW = (885600.0, 889200.0, 24.0)  # start, end, scale -- matches burstiness_control.py
+BURSTGPT_WINDOW = (
+    885600.0,
+    889200.0,
+    24.0,
+)  # start, end, scale -- matches burstiness_control.py
 
 
 def write_jsonl(path: str, rows: list[tuple[float, int, int]]) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         for arrival, p, o in rows:
-            fh.write(json.dumps({"arrival": round(arrival, 6), "prompt_tokens": p, "output_tokens": o}) + "\n")
+            fh.write(
+                json.dumps(
+                    {
+                        "arrival": round(arrival, 6),
+                        "prompt_tokens": p,
+                        "output_tokens": o,
+                    }
+                )
+                + "\n"
+            )
     print(f"wrote {path}: {len(rows)} requests")
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--burstgpt", required=True, help="path to BurstGPT_1.csv")
-    p.add_argument("--azure", required=True, help="path to AzureLLMInferenceTrace_conv.csv")
-    p.add_argument("--poisson-times", required=True, help="existing hw_confirm_poisson_timing.txt (bare seconds, one per line)")
+    p.add_argument(
+        "--azure", required=True, help="path to AzureLLMInferenceTrace_conv.csv"
+    )
+    p.add_argument(
+        "--poisson-times",
+        required=True,
+        help="existing hw_confirm_poisson_timing.txt (bare seconds, one per line)",
+    )
     p.add_argument("--out-dir", default=".")
     p.add_argument("--seed", type=int, default=20261230)
     args = p.parse_args()
@@ -64,26 +86,41 @@ def main() -> int:
     start, end, scale = BURSTGPT_WINDOW
 
     burst = load_burstgpt(args.burstgpt)
-    real_rows = [((t - start) / scale, p_, o_) for t, p_, o_ in burst if start <= t < end]
-    real_rows.sort(key=lambda r: r[0])  # key=, not bare sorted(): ties must keep real arrival order, not break by size
-    write_jsonl(os.path.join(args.out_dir, "hw_confirm_real_timing_sized.jsonl"), real_rows)
+    real_rows = [
+        ((t - start) / scale, p_, o_) for t, p_, o_ in burst if start <= t < end
+    ]
+    real_rows.sort(
+        key=lambda r: r[0]
+    )  # key=, not bare sorted(): ties must keep real arrival order, not break by size
+    write_jsonl(
+        os.path.join(args.out_dir, "hw_confirm_real_timing_sized.jsonl"), real_rows
+    )
 
-    poisson_times = sorted(float(line) for line in open(args.poisson_times, encoding="utf-8"))
+    with open(args.poisson_times, encoding="utf-8") as source:
+        poisson_times = sorted(float(line) for line in source)
     if len(poisson_times) != len(real_rows):
         raise SystemExit(
-            f"poisson/real arrival count mismatch: {len(poisson_times)} vs {len(real_rows)} "
+            f"poisson/real counts differ: {len(poisson_times)} vs {len(real_rows)} "
             "-- is --poisson-times rate-matched to this same window?"
         )
     sizes = [(p_, o_) for _, p_, o_ in real_rows]
     rng = random.Random(args.seed)
     rng.shuffle(sizes)
-    poisson_rows = list(zip(poisson_times, [s[0] for s in sizes], [s[1] for s in sizes]))
-    write_jsonl(os.path.join(args.out_dir, "hw_confirm_poisson_timing_sized.jsonl"), poisson_rows)
+    poisson_rows = list(
+        zip(poisson_times, [s[0] for s in sizes], [s[1] for s in sizes], strict=True)
+    )
+    write_jsonl(
+        os.path.join(args.out_dir, "hw_confirm_poisson_timing_sized.jsonl"),
+        poisson_rows,
+    )
 
     azure = load_azure_conv(args.azure)
     bin_s = 120.0
     nb = int(azure[-1][0] // bin_s)
-    counts = [(i, len([1 for t, _, _ in azure if i * bin_s <= t < (i + 1) * bin_s])) for i in range(nb)]
+    counts = [
+        (i, len([1 for t, _, _ in azure if i * bin_s <= t < (i + 1) * bin_s]))
+        for i in range(nb)
+    ]
     busiest_idx = max(counts, key=lambda c: c[1])[0]
     a_start = busiest_idx * bin_s
     azure_rows = [
@@ -92,7 +129,10 @@ def main() -> int:
         if a_start <= t < a_start + bin_s
     ]
     azure_rows.sort(key=lambda r: r[0])  # key=, not bare sorted(): see note above
-    write_jsonl(os.path.join(args.out_dir, "hw_confirm_azure_busiest_2min_sized.jsonl"), azure_rows)
+    write_jsonl(
+        os.path.join(args.out_dir, "hw_confirm_azure_busiest_2min_sized.jsonl"),
+        azure_rows,
+    )
     return 0
 
 

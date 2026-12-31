@@ -14,6 +14,7 @@ project), TTFT attainment never reaches 95% at ANY topology up to 12:1 -- the
 256-row prefill-dispatch cap, not the A:F ratio, is the bottleneck. See
 TRAFFIC.md.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -69,18 +70,26 @@ def main() -> int:
     p.add_argument("--out", required=True)
     args = p.parse_args()
 
-    costs = CostModel.from_json(open(args.costs, encoding="utf-8").read())
+    with open(args.costs, encoding="utf-8") as source:
+        costs = CostModel.from_json(source.read())
     results = []
 
     if args.azure:
         azure = load_azure_conv(args.azure)
         bin_s = 120.0
         nb = int(azure[-1][0] // bin_s)
-        counts = [(i, len([1 for t, _, _ in azure if i * bin_s <= t < (i + 1) * bin_s])) for i in range(nb)]
+        counts = [
+            (i, len([1 for t, _, _ in azure if i * bin_s <= t < (i + 1) * bin_s]))
+            for i in range(nb)
+        ]
         busiest = max(counts, key=lambda c: c[1])[0]
         quietest = min((c for c in counts if c[1] > 5), key=lambda c: c[1])[0]
         mid = sorted(counts, key=lambda c: c[1])[len(counts) // 2][0]
-        for label, idx in [("azure_busiest_2min", busiest), ("azure_quietest_2min", quietest), ("azure_median_2min", mid)]:
+        for label, idx in [
+            ("azure_busiest_2min", busiest),
+            ("azure_quietest_2min", quietest),
+            ("azure_median_2min", mid),
+        ]:
             results.append(run(costs, azure, idx * bin_s, (idx + 1) * bin_s, label))
 
     if args.burstgpt:
